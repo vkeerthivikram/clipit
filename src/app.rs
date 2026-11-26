@@ -10,6 +10,7 @@ use cosmic::iced::{Alignment, Length, Limits, Subscription};
 use cosmic::iced::{window::Id, Task};
 use cosmic::widget::{self, icon, image, text_input};
 use cosmic::{theme, Element};
+use std::io::Read;
 
 use crate::clipboard::{self, Clip};
 use crate::history::{
@@ -582,7 +583,14 @@ impl App {
                 ) else {
                     return Task::none();
                 };
-                tokio::task::spawn_blocking(move || match std::fs::read(path) {
+                // Hold the file open in case a history change removes the path
+                // before the clipboard task reads it.
+                let file = std::fs::File::open(path);
+                tokio::task::spawn_blocking(move || match file.and_then(|mut file| {
+                    let mut bytes = Vec::new();
+                    file.read_to_end(&mut bytes)?;
+                    Ok(bytes)
+                }) {
                     Ok(bytes) => {
                         let hash = clipboard::hash_bytes(&bytes);
                         let format =
@@ -599,7 +607,7 @@ impl App {
         };
         self.history.restore(entry);
         self.history.trim(self.config.history_size);
-        self.history.save();
+        self.history.save(&self.last_deleted);
 
         let mut tasks = vec![Task::perform(
             async move {
@@ -743,9 +751,10 @@ impl cosmic::Application for App {
             })
             .unwrap_or_default();
 
-        let mut history = History::load();
-        history.prune(config.expire_days);
-        history.trim(config.history_size);
+        let mut history = History::load(&crate::history::data_dir());
+        if history.apply_limits(config.expire_days, config.history_size) {
+            history.save(&[]);
+        }
 
         register_shortcut();
 
@@ -860,8 +869,9 @@ impl cosmic::Application for App {
             }
             Message::Config(config) => {
                 self.config = config;
-                self.history.prune(self.config.expire_days);
-                self.history.trim(self.config.history_size);
+                if self.history.apply_limits(self.config.expire_days, self.config.history_size) {
+                    self.history.save(&self.last_deleted);
+                }
             }
             Message::ClipboardContent(content) => match content {
                 Clip::Text { text, html } => {
@@ -879,14 +889,14 @@ impl cosmic::Application for App {
                         self.last_set = None;
                         self.history.prune(self.config.expire_days);
                         self.history.trim(self.config.history_size);
-                        self.history.save();
+                        self.history.save(&self.last_deleted);
                     }
                 }
                 Clip::Image { bytes, format } => {
                     if self.history.add_image(&bytes, format.ext()) {
                         self.history.prune(self.config.expire_days);
                         self.history.trim(self.config.history_size);
-                        self.history.save();
+                        self.history.save(&self.last_deleted);
                     }
                 }
             },
@@ -902,7 +912,7 @@ impl cosmic::Application for App {
                     if self.last_deleted.len() > 20 {
                         self.last_deleted.remove(0);
                     }
-                    self.history.save();
+                    self.history.save(&self.last_deleted);
                 }
                 if self.expanded.as_deref() == Some(&id) {
                     self.expanded = None;
@@ -911,12 +921,12 @@ impl cosmic::Application for App {
             Message::UndoDelete => {
                 if let Some(entry) = self.last_deleted.pop() {
                     self.history.restore(entry);
-                    self.history.save();
+                    self.history.save(&self.last_deleted);
                 }
             }
             Message::TogglePin(id) => {
                 self.history.toggle_pin(&id);
-                self.history.save();
+                self.history.save(&self.last_deleted);
             }
             Message::ToggleExpand(id) => {
                 self.expanded = if self.expanded.as_deref() == Some(id.as_str()) {
@@ -935,7 +945,7 @@ impl cosmic::Application for App {
             }
             Message::ClearHistory => {
                 self.history.clear();
-                self.history.save();
+                self.history.save(&self.last_deleted);
             }
             Message::Search(search) => {
                 self.search = search;
@@ -975,7 +985,7 @@ impl cosmic::Application for App {
                     self.config.history_size = next;
                     self.write_config();
                     self.history.trim(next);
-                    self.history.save();
+                    self.history.save(&self.last_deleted);
                 }
             }
             Message::PollRate(direction) => {
@@ -991,7 +1001,7 @@ impl cosmic::Application for App {
                     self.config.expire_days = next;
                     self.write_config();
                     self.history.prune(next);
-                    self.history.save();
+                    self.history.save(&self.last_deleted);
                 }
             }
             Message::ToggleImages(enabled) => {

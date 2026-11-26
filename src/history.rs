@@ -1,6 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::io::Read;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::fs::{self, File, OpenOptions};
+use std::io;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Skip clipboard contents bigger than this (bytes).
@@ -41,27 +44,80 @@ pub struct Entry {
 }
 
 /// Clipboard history, stored newest-first. Pinned entries are shown first.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Default)]
 pub struct History {
     entries: Vec<Entry>,
+    storage: Option<Storage>,
+}
+
+struct Storage {
+    dir: PathBuf,
+    // Each panel instance has its own history and Undo state. Only one
+    // instance can write the shared history and reclaim its image files.
+    _lock: File,
+}
+
+impl Storage {
+    fn open(dir: &Path) -> io::Result<Self> {
+        ensure_private_dir(dir)?;
+        let lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(dir.join("history.lock"))?;
+        lock.try_lock()?;
+        Ok(Self {
+            dir: dir.to_owned(),
+            _lock: lock,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredHistory {
+    Array(Vec<Entry>),
+    Object { entries: Vec<Entry> },
 }
 
 impl History {
-    pub fn load() -> Self {
-        harden_existing();
-        let Ok(mut file) = std::fs::File::open(path()) else {
-            return Self::default();
+    pub fn load(dir: &Path) -> Self {
+        let storage = match Storage::open(dir) {
+            Ok(storage) => {
+                harden_existing(dir);
+                Some(storage)
+            }
+            Err(why) => {
+                eprintln!("clipit: cannot open history for writing: {why}");
+                None
+            }
         };
-        let mut buf = String::new();
-        if file.read_to_string(&mut buf).is_err() {
-            return Self::default();
-        }
-        let mut history: History = serde_json::from_str(&buf).unwrap_or_default();
-        let dir = data_dir();
+        let json = match fs::read(dir.join("history.json")) {
+            Ok(json) => json,
+            Err(why) if why.kind() == io::ErrorKind::NotFound => {
+                return Self {
+                    storage,
+                    ..Self::default()
+                };
+            }
+            Err(why) => {
+                eprintln!("clipit: cannot read history: {why}");
+                return Self::default();
+            }
+        };
+        let mut entries = match serde_json::from_slice(&json) {
+            Ok(StoredHistory::Array(entries) | StoredHistory::Object { entries }) => entries,
+            Err(why) => {
+                // Leave the unreadable snapshot and its payloads available for recovery.
+                eprintln!("clipit: cannot decode history: {why}");
+                return Self::default();
+            }
+        };
         // Backfill ids/timestamps from older versions and drop image entries
         // whose payload file vanished.
         let now = now_secs();
-        history.entries.retain_mut(|e| {
+        entries.retain_mut(|e| {
             if e.id.is_empty() {
                 e.id = hash_hex(e.text.as_bytes());
             }
@@ -69,37 +125,61 @@ impl History {
                 e.ts = now;
             }
             if e.kind == Kind::Image {
-                return image_path(&dir, e.image.as_deref())
-                    .map(|p| p.is_file())
-                    .unwrap_or(false);
+                return image_path(dir, e.image.as_deref()).is_some_and(|path| path.is_file());
             }
             true
         });
+        let history = Self { entries, storage };
+        history.remove_orphan_images(&[]);
         history
     }
 
-    pub fn save(&self) {
-        let path = path();
-        if let Some(dir) = path.parent()
-            && let Err(why) = ensure_private_dir(dir)
-        {
-            eprintln!("clipit: cannot create data dir: {why}");
+    pub fn save(&self, undo: &[Entry]) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        let path = storage.dir.join("history.json");
+        let tmp = storage.dir.join("history.json.tmp");
+        let result = serde_json::to_vec(&self.entries)
+            .map_err(io::Error::from)
+            .and_then(|json| write_private(&tmp, &json))
+            .and_then(|()| fs::rename(&tmp, &path));
+        match result {
+            Ok(()) => self.remove_orphan_images(undo),
+            Err(why) => {
+                eprintln!("clipit: cannot save history: {why}");
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+
+    fn remove_orphan_images(&self, undo: &[Entry]) {
+        let Some(storage) = &self.storage else {
+            return;
+        };
+        let dir = storage.dir.join("images");
+        if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
             return;
         }
-        let tmp = path.with_extension("json.tmp");
-        match serde_json::to_string(&self.entries) {
-            Ok(json) => {
-                if let Err(why) = write_private(&tmp, json.as_bytes()) {
-                    eprintln!("clipit: cannot save history: {why}");
-                    let _ = std::fs::remove_file(&tmp);
-                    return;
-                }
-                if let Err(why) = std::fs::rename(&tmp, &path) {
-                    eprintln!("clipit: cannot save history: {why}");
-                    let _ = std::fs::remove_file(&tmp);
-                }
+        let Ok(files) = fs::read_dir(dir) else {
+            return;
+        };
+        let retained: HashSet<_> = self.entries
+            .iter()
+            .chain(undo)
+            .filter_map(|entry| entry.image.as_deref())
+            .collect();
+        for file in files.flatten() {
+            let name = file.file_name();
+            if let Some(name) = name.to_str()
+                && is_clipit_image(name)
+                && !retained.contains(name)
+                && file.file_type().is_ok_and(|kind| kind.is_file())
+                && let Err(why) = fs::remove_file(file.path())
+                && why.kind() != io::ErrorKind::NotFound
+            {
+                eprintln!("clipit: cannot remove unused image {name}: {why}");
             }
-            Err(why) => eprintln!("clipit: cannot serialize history: {why}"),
         }
     }
 
@@ -136,14 +216,17 @@ impl History {
     /// Add image bytes as the newest entry. `format` picks the payload file
     /// extension. Returns whether it was recorded.
     pub fn add_image(&mut self, bytes: &[u8], ext: &str) -> bool {
+        let Some(storage) = &self.storage else {
+            return false;
+        };
         let id = hash_hex(bytes);
-        let dir = data_dir();
-        if let Err(why) = ensure_private_dir(&dir.join("images")) {
+        let dir = storage.dir.join("images");
+        if let Err(why) = ensure_private_dir(&dir) {
             eprintln!("clipit: cannot create image dir: {why}");
             return false;
         }
         let file = format!("{id}.{ext}");
-        let target = dir.join("images").join(&file);
+        let target = dir.join(&file);
         if !target.is_file()
             && let Err(why) = write_private(&target, bytes)
         {
@@ -216,6 +299,14 @@ impl History {
             .retain(|e| e.pinned || e.ts >= cutoff);
     }
 
+    /// Whether applying the limits changed the entries that need to be saved.
+    pub fn apply_limits(&mut self, expire_days: u64, history_size: usize) -> bool {
+        let previous_size = self.entries.len();
+        self.prune(expire_days);
+        self.trim(history_size);
+        self.entries.len() != previous_size
+    }
+
     /// Display order: pinned first (most recent first inside each group).
     pub fn display(&self) -> Vec<Entry> {
         let mut entries = self.entries.clone();
@@ -244,8 +335,13 @@ pub fn data_dir() -> PathBuf {
     base.join("clipit")
 }
 
-fn path() -> PathBuf {
-    data_dir().join("history.json")
+fn is_clipit_image(name: &str) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    matches!(ext, "png" | "jpg" | "gif" | "webp" | "bmp")
+        && stem.len() == 16
+        && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 pub fn image_path(dir: &std::path::Path, file: Option<&str>) -> Option<PathBuf> {
@@ -283,20 +379,19 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
 
 fn tighten(path: &std::path::Path, mode: u32) {
     use std::os::unix::fs::PermissionsExt;
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = path.symlink_metadata() else {
         return;
     };
-    if meta.permissions().mode() & 0o077 != 0 {
+    if !meta.is_symlink() && meta.permissions().mode() & 0o077 != 0 {
         let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
     }
 }
 
-fn harden_existing() {
-    let dir = data_dir();
-    tighten(&dir, 0o700);
-    tighten(&path(), 0o600);
+fn harden_existing(dir: &Path) {
+    tighten(dir, 0o700);
+    tighten(&dir.join("history.json"), 0o600);
     let images = dir.join("images");
-    if images.is_dir() {
+    if images.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
         tighten(&images, 0o700);
         if let Ok(read) = std::fs::read_dir(&images) {
             for entry in read.flatten() {
@@ -340,6 +435,28 @@ pub fn rel_time(ts: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "clipit-test-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            ensure_private_dir(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn dedupe_moves_to_front_without_duplicates() {
@@ -430,13 +547,11 @@ mod tests {
     #[test]
     fn write_private_sets_owner_only_perms() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("clipit-test-{}", std::process::id()));
-        let file = dir.join("probe.json");
-        ensure_private_dir(&dir).unwrap();
+        let dir = TestDir::new();
+        let file = dir.0.join("probe.json");
         write_private(&file, b"{}").unwrap();
         assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
-        std::fs::remove_dir_all(&dir).ok();
+        assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
     }
 
     #[test]
@@ -458,9 +573,123 @@ mod tests {
 
     #[test]
     fn entries_without_html_roundtrip_from_old_schema() {
-        let json = r#"{"entries":[{"id":"abc","text":"hi","image":null,"kind":"text","pinned":false,"ts":5}]}"#;
-        let history: History = serde_json::from_str(json).unwrap();
-        assert_eq!(history.entries[0].text, "hi");
-        assert!(history.entries[0].html.is_none());
+        let dir = TestDir::new();
+        let entry = r#"{"text":"hi","kind":"text","pinned":true}"#;
+        for json in [format!("[{entry}]"), format!(r#"{{"entries":[{entry}]}}"#)] {
+            write_private(&dir.0.join("history.json"), json.as_bytes()).unwrap();
+            let history = History::load(&dir.0);
+            let entry = history.get(&hash_hex(b"hi")).unwrap();
+            assert_eq!(entry.text, "hi");
+            assert!(entry.pinned);
+            assert!(entry.html.is_none());
+            assert!(entry.ts > 0);
+            history.save(&[]);
+            drop(history);
+            assert_eq!(History::load(&dir.0).pinned_count(), 1);
+        }
+    }
+
+    #[test]
+    fn saved_history_reloads_pins_html_and_images() {
+        let dir = TestDir::new();
+        let mut history = History::load(&dir.0);
+        assert!(history.add_text("body".into(), Some("<b>body</b>".into()), &[]));
+        history.toggle_pin(&hash_hex(b"body"));
+        assert!(history.add_image(b"image bytes", "png"));
+        history.save(&[]);
+        drop(history);
+
+        let history = History::load(&dir.0);
+        assert_eq!(history.total(), 2);
+        assert_eq!(history.pinned_count(), 1);
+        assert_eq!(history.display()[0].html.as_deref(), Some("<b>body</b>"));
+        let image = history.get(&hash_hex(b"image bytes")).unwrap();
+        let payload = image_path(&dir.0, image.image.as_deref()).unwrap();
+        assert_eq!(fs::read(payload).unwrap(), b"image bytes");
+    }
+
+    #[test]
+    fn clear_trim_and_expiry_keep_only_referenced_images() {
+        let dir = TestDir::new();
+        let mut history = History::load(&dir.0);
+        let images = dir.0.join("images");
+        let path = |bytes| images.join(format!("{}.png", hash_hex(bytes)));
+        for bytes in [b"pinned".as_slice(), b"old", b"trimmed", b"undo", b"clear"] {
+            assert!(history.add_image(bytes, "png"));
+        }
+        history.toggle_pin(&hash_hex(b"pinned"));
+        history.entries.iter_mut().find(|e| e.id == hash_hex(b"old")).unwrap().ts = 1;
+        let deleted = history.delete(&hash_hex(b"undo")).unwrap();
+        history.save(std::slice::from_ref(&deleted));
+        assert!(history.apply_limits(1, 1));
+        history.save(std::slice::from_ref(&deleted));
+        assert!(!path(b"old").exists());
+        assert!(!path(b"trimmed").exists());
+        assert!(path(b"clear").exists());
+
+        history.clear();
+        history.save(std::slice::from_ref(&deleted));
+        assert!(!path(b"clear").exists());
+        assert!(path(b"pinned").is_file());
+        history.restore(deleted);
+        history.save(&[]);
+        assert!(path(b"undo").is_file());
+
+        // A deleted entry outside the Undo window has no live reference.
+        assert!(history.delete(&hash_hex(b"undo")).is_some());
+        history.save(&[]);
+        assert!(!path(b"undo").exists());
+    }
+
+    #[test]
+    fn startup_cleans_orphans_only_after_loading_a_valid_snapshot() {
+        let dir = TestDir::new();
+        let images = dir.0.join("images");
+        let orphan = images.join("0123456789abcdef.png");
+        let unrelated = images.join("notes.png");
+        ensure_private_dir(&images).unwrap();
+        write_private(&orphan, b"orphan").unwrap();
+        write_private(&unrelated, b"notes").unwrap();
+        let snapshot = dir.0.join("history.json");
+        write_private(&snapshot, b"invalid JSON").unwrap();
+
+        let mut history = History::load(&dir.0);
+        assert!(history.add_text("new".into(), None, &[]));
+        history.save(&[]);
+        assert_eq!(fs::read(&snapshot).unwrap(), b"invalid JSON");
+        assert!(orphan.is_file());
+
+        write_private(&snapshot, b"[]").unwrap();
+        let _history = History::load(&dir.0);
+        assert!(!orphan.exists());
+        assert!(unrelated.is_file());
+    }
+
+    #[test]
+    fn failed_save_and_competing_instance_do_not_remove_saved_images() {
+        let dir = TestDir::new();
+        let mut history = History::load(&dir.0);
+        assert!(history.add_image(b"image bytes", "png"));
+        history.save(&[]);
+        let entry = history.get(&hash_hex(b"image bytes")).unwrap();
+        let payload = image_path(&dir.0, entry.image.as_deref()).unwrap();
+        let snapshot = fs::read(dir.0.join("history.json")).unwrap();
+
+        let mut secondary = History::load(&dir.0);
+        assert_eq!(secondary.total(), 1);
+        secondary.clear();
+        secondary.save(&[]);
+        assert!(payload.is_file());
+
+        let tmp = dir.0.join("history.json.tmp");
+        ensure_private_dir(&tmp).unwrap();
+        history.clear();
+        history.save(&[]);
+        assert_eq!(fs::read(dir.0.join("history.json")).unwrap(), snapshot);
+        assert!(payload.is_file());
+
+        fs::remove_dir(&tmp).unwrap();
+        history.save(&[]);
+        assert!(!payload.exists());
     }
 }
