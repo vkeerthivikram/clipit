@@ -25,3 +25,10 @@ copy = 复制
 show-html = 显示 HTML 源码
 show-text = 显示格式化文本
 time-now = 刚刚
+
+pause-capture = 暂停记录
+purge-history = 清空所有历史
+confirm-purge-history = 同时删除已固定的项目和撤销记录？
+cancel-purge-history = 取消
+purged-history = 已清空历史
+purge-history-failed = 未能清空所有历史: { $error }

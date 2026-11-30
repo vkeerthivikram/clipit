@@ -29,3 +29,10 @@ copy = Copiază
 show-html = Afișează sursa HTML
 show-text = Afișează textul formatat
 time-now = acum
+
+pause-capture = Oprește temporar capturarea
+purge-history = Șterge tot istoricul
+confirm-purge-history = Ștergi și elementele fixate și istoricul de anulare?
+cancel-purge-history = Anulează
+purged-history = Istoric șters
+purge-history-failed = Nu s-a putut șterge tot istoricul: { $error }

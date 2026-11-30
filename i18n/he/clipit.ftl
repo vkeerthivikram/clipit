@@ -30,3 +30,10 @@ copy = העתקה
 show-html = הצגת מקור HTML
 show-text = הצגת טקסט מעוצב
 time-now = עכשיו
+
+pause-capture = השהיית הלכידה
+purge-history = מחיקת כל ההיסטוריה
+confirm-purge-history = למחוק גם פריטים מוצמדים ואת היסטוריית הביטול?
+cancel-purge-history = ביטול
+purged-history = ההיסטוריה נמחקה
+purge-history-failed = לא ניתן למחוק את כל ההיסטוריה: { $error }

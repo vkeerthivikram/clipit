@@ -34,3 +34,10 @@ copy = Copier
 show-html = Afficher la source HTML
 show-text = Afficher le texte mis en forme
 time-now = à l'instant
+
+pause-capture = Suspendre la capture
+purge-history = Effacer tout l’historique
+confirm-purge-history = Effacer aussi les éléments épinglés et l’historique des annulations ?
+cancel-purge-history = Annuler
+purged-history = Historique effacé
+purge-history-failed = Impossible d’effacer tout l’historique: { $error }

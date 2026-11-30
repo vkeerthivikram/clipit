@@ -34,3 +34,10 @@ copy = Copia
 show-html = Mostra sorgente HTML
 show-text = Mostra testo formattato
 time-now = adesso
+
+pause-capture = Sospendi acquisizione
+purge-history = Cancella tutta la cronologia
+confirm-purge-history = Cancellare anche gli elementi fissati e la cronologia delle operazioni annullabili?
+cancel-purge-history = Annulla
+purged-history = Cronologia cancellata
+purge-history-failed = Impossibile cancellare tutta la cronologia: { $error }

@@ -130,57 +130,81 @@ impl History {
             true
         });
         let history = Self { entries, storage };
-        history.remove_orphan_images(&[]);
+        if let Err(why) = history.remove_orphan_images(&[]) {
+            eprintln!("clipit: cannot remove unused images: {why}");
+        }
         history
     }
 
-    pub fn save(&self, undo: &[Entry]) {
-        let Some(storage) = &self.storage else {
-            return;
-        };
+    fn write_snapshot(storage: &Storage, entries: &[Entry]) -> io::Result<()> {
         let path = storage.dir.join("history.json");
         let tmp = storage.dir.join("history.json.tmp");
-        let result = serde_json::to_vec(&self.entries)
+        let result = serde_json::to_vec(entries)
             .map_err(io::Error::from)
             .and_then(|json| write_private(&tmp, &json))
             .and_then(|()| fs::rename(&tmp, &path));
-        match result {
-            Ok(()) => self.remove_orphan_images(undo),
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+        result
+    }
+
+    /// Returns false when a write or image cleanup needs to be retried.
+    pub fn save(&self, undo: &[Entry]) -> bool {
+        // A read-only secondary instance does not own the persistent snapshot.
+        let Some(storage) = &self.storage else { return true };
+        match Self::write_snapshot(storage, &self.entries)
+            .and_then(|()| self.remove_orphan_images(undo))
+        {
+            Ok(()) => true,
             Err(why) => {
-                eprintln!("clipit: cannot save history: {why}");
-                let _ = fs::remove_file(&tmp);
+                eprintln!("clipit: cannot save history or remove unused images: {why}");
+                false
             }
         }
     }
 
-    fn remove_orphan_images(&self, undo: &[Entry]) {
-        let Some(storage) = &self.storage else {
-            return;
-        };
+    /// Purge the live snapshot and its image payloads, including pins/undo.
+    pub fn purge(&mut self, undo: &mut Vec<Entry>) -> io::Result<()> {
+        let storage = self.storage.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::PermissionDenied, "history is not writable")
+        })?;
+        Self::write_snapshot(storage, &[])?;
+        self.entries.clear();
+        undo.clear();
+        self.remove_orphan_images(&[])
+    }
+
+    fn remove_orphan_images(&self, undo: &[Entry]) -> io::Result<()> {
+        let Some(storage) = &self.storage else { return Ok(()) };
         let dir = storage.dir.join("images");
-        if !dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
-            return;
+        match dir.symlink_metadata() {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid image directory")),
+            Err(why) if why.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(why) => return Err(why),
         }
-        let Ok(files) = fs::read_dir(dir) else {
-            return;
-        };
+        let files = fs::read_dir(dir)?;
         let retained: HashSet<_> = self.entries
             .iter()
             .chain(undo)
             .filter_map(|entry| entry.image.as_deref())
             .collect();
-        for file in files.flatten() {
+        let mut result = Ok(());
+        for file in files {
+            let file = file?;
             let name = file.file_name();
             if let Some(name) = name.to_str()
                 && is_clipit_image(name)
                 && !retained.contains(name)
-                && file.file_type().is_ok_and(|kind| kind.is_file())
+                && file.file_type()?.is_file()
                 && let Err(why) = fs::remove_file(file.path())
                 && why.kind() != io::ErrorKind::NotFound
             {
-                eprintln!("clipit: cannot remove unused image {name}: {why}");
+                result = Err(why);
             }
         }
+        result
     }
 
     /// Add text as the newest entry, unless it matches an ignore pattern.
@@ -193,10 +217,15 @@ impl History {
         ignore: &[String],
     ) -> bool {
         let lower = text.to_lowercase();
+        let lower_html = html.as_deref().map(str::to_lowercase);
         if ignore
             .iter()
             .filter(|p| !p.trim().is_empty())
-            .any(|p| lower.contains(p.trim().to_lowercase().as_str()))
+            .any(|p| {
+                let pattern = p.trim().to_lowercase();
+                lower.contains(&pattern)
+                    || lower_html.as_ref().is_some_and(|html| html.contains(&pattern))
+            })
         {
             return false;
         }
@@ -294,9 +323,19 @@ impl History {
         if expire_days == 0 {
             return;
         }
-        let cutoff = now_secs().saturating_sub(expire_days * 86_400);
-        self.entries
-            .retain(|e| e.pinned || e.ts >= cutoff);
+        let cutoff = now_secs().saturating_sub(expire_days.saturating_mul(86_400));
+        self.entries.retain(|e| e.pinned || e.ts > cutoff);
+    }
+
+    /// Deleted entries cannot be restored past the same TTL as active entries.
+    pub fn prune_undo(undo: &mut Vec<Entry>, expire_days: u64) -> bool {
+        if expire_days == 0 {
+            return false;
+        }
+        let cutoff = now_secs().saturating_sub(expire_days.saturating_mul(86_400));
+        let before = undo.len();
+        undo.retain(|entry| entry.ts > cutoff);
+        undo.len() != before
     }
 
     /// Whether applying the limits changed the entries that need to be saved.
@@ -515,6 +554,45 @@ mod tests {
         assert!(!h.add_text("Token: abc123".into(), None, &patterns));
         assert!(h.add_text("harmless".into(), None, &patterns));
         assert_eq!(h.total(), 1);
+    }
+
+    #[test]
+    fn ignore_patterns_apply_to_the_rich_alternative() {
+        let mut history = History::default();
+        let patterns = ["privacy label".to_owned()];
+        assert!(!history.add_text(
+            "visible text".into(), Some("<b>Privacy Label</b>".into()), &patterns,
+        ));
+        assert_eq!(history.total(), 0);
+    }
+
+    #[test]
+    fn purge_removes_pins_undo_and_image_files_from_the_live_store() {
+        let dir = TestDir::new();
+        let mut history = History::load(&dir.0);
+        assert!(history.add_image(b"pinned sample", "png"));
+        assert!(history.add_image(b"undo sample", "png"));
+        history.toggle_pin(&hash_hex(b"pinned sample"));
+        let mut undo = vec![history.delete(&hash_hex(b"undo sample")).unwrap()];
+        history.save(&undo);
+        assert_eq!(fs::read_dir(dir.0.join("images")).unwrap().count(), 2);
+        history.purge(&mut undo).unwrap();
+        assert_eq!(history.total(), 0);
+        assert!(undo.is_empty());
+        assert_eq!(fs::read_dir(dir.0.join("images")).unwrap().count(), 0);
+        drop(history);
+        assert_eq!(History::load(&dir.0).total(), 0);
+    }
+
+    #[test]
+    fn deleted_entries_expire_from_undo() {
+        let mut history = History::default();
+        assert!(history.add_text("old".into(), None, &[]));
+        history.entries[0].ts = 1;
+        let mut undo = vec![history.delete(&hash_hex(b"old")).unwrap()];
+        assert!(!History::prune_undo(&mut undo, 0));
+        assert!(History::prune_undo(&mut undo, 1));
+        assert!(undo.is_empty());
     }
 
     #[test]

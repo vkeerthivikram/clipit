@@ -2,11 +2,16 @@ use cosmic::iced::futures::SinkExt;
 use cosmic::iced::{futures, Subscription};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
-use wl_clipboard_rs::paste::ClipboardType;
 
 pub fn hash_text(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn hash_regular_text(text: &str, html: Option<&str>) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    ("text", text, html).hash(&mut hasher);
     hasher.finish()
 }
 
@@ -76,93 +81,21 @@ pub enum Clip {
     },
 }
 
-/// Reads plain text from the regular clipboard.
-fn read_plain() -> Option<String> {
-    read_text_from(ClipboardType::Regular)
-}
-
-/// Reads plain text from the primary selection (middle-click copy).
-fn read_primary_text() -> Option<String> {
-    read_text_from(ClipboardType::Primary)
-}
-
-fn read_text_from(clipboard: ClipboardType) -> Option<String> {
-    use std::io::Read as _;
-    use wl_clipboard_rs::paste::{get_contents, MimeType, Seat};
-
-    let (pipe, _) = get_contents(clipboard, Seat::Unspecified, MimeType::Text).ok()?;
-    let mut buf = Vec::new();
-    let limit = (crate::history::MAX_ENTRY_BYTES + 1) as u64;
-    pipe.take(limit).read_to_end(&mut buf).ok()?;
-    if buf.len() > crate::history::MAX_ENTRY_BYTES {
-        return None;
-    }
-    String::from_utf8(buf).ok()
-}
-
-/// Reads text/html from the regular clipboard, if offered.
-fn read_html() -> Option<String> {
-    use std::io::Read as _;
-    use wl_clipboard_rs::paste::{get_contents, ClipboardType, MimeType, Seat};
-
-    let (pipe, _) = get_contents(
-        ClipboardType::Regular,
-        Seat::Unspecified,
-        MimeType::Specific("text/html"),
-    )
-    .ok()?;
-    let mut buf = Vec::new();
-    let limit = (crate::history::MAX_ENTRY_BYTES + 1) as u64;
-    pipe.take(limit).read_to_end(&mut buf).ok()?;
-    if buf.len() > crate::history::MAX_ENTRY_BYTES {
-        return None;
-    }
-    String::from_utf8(buf).ok()
-}
-
-/// Reads an image from the regular clipboard. PNG is preferred, then the
-/// other formats the image widget can render. Bytes must survive the
-/// format sniff, so mislabeled offers are not stored.
-fn read_image() -> Option<Clip> {
-    use std::io::Read as _;
-    use wl_clipboard_rs::paste::{get_contents, ClipboardType, Error, MimeType, Seat};
-
-    let mimes = [
-        "image/png", "image/jpeg", "image/gif", "image/webp", "image/bmp",
-    ];
-    for mime in mimes {
-        let (pipe, _) = match get_contents(
-            ClipboardType::Regular,
-            Seat::Unspecified,
-            MimeType::Specific(mime),
-        ) {
-            Ok(pair) => pair,
-            Err(Error::NoMimeType) => continue,
-            Err(_) => return None,
-        };
-        let mut buf = Vec::new();
-        let limit = (crate::history::MAX_IMAGE_BYTES + 1) as u64;
-        pipe.take(limit).read_to_end(&mut buf).ok()?;
-        if buf.is_empty() || buf.len() > crate::history::MAX_IMAGE_BYTES {
-            return None;
-        }
-        if let Some(actual) = sniff_format(&buf) {
-            return Some(Clip::Image {
-                bytes: buf,
-                format: actual,
-            });
-        }
-        return None;
-    }
-    None
-}
-
-/// Reads text, or (when enabled) an image, from the regular clipboard.
 fn read_clipboard(capture_images: bool) -> Option<Clip> {
-    match read_plain() {
-        Some(text) => Some(Clip::Text { text, html: None }),
-        None if capture_images => read_image(),
-        None => None,
+    match crate::selection::read(false, capture_images)? {
+        crate::selection::Payload::Text { text, html } => Some(Clip::Text { text, html }),
+        crate::selection::Payload::Image(bytes) if !bytes.is_empty() => {
+            let format = sniff_format(&bytes)?;
+            Some(Clip::Image { bytes, format })
+        }
+        crate::selection::Payload::Image(_) => None,
+    }
+}
+
+fn read_primary_text() -> Option<String> {
+    match crate::selection::read(true, false)? {
+        crate::selection::Payload::Text { text, .. } => Some(text),
+        crate::selection::Payload::Image(_) => None,
     }
 }
 
@@ -219,14 +152,19 @@ fn copy_to(
 /// baseline and is not emitted: an empty startup state means the first copy
 /// after launch is recorded, while an existing clipboard value is not
 /// re-added to the restored history.
-pub fn watch(poll_ms: u64, capture_images: bool, capture_primary: bool) -> Subscription<Clip> {
+pub fn watch(
+    poll_ms: u64,
+    capture_images: bool,
+    capture_primary: bool,
+    epoch: u64,
+) -> Subscription<(u64, Clip)> {
     Subscription::run_with(
-        (poll_ms, capture_images, capture_primary),
+        (poll_ms, capture_images, capture_primary, epoch),
         |params| {
-            let (poll_ms, capture_images, capture_primary) = *params;
+            let (poll_ms, capture_images, capture_primary, epoch) = *params;
             cosmic::iced::stream::channel(
                 4,
-                move |mut output: futures::channel::mpsc::Sender<Clip>| async move {
+                move |mut output: futures::channel::mpsc::Sender<(u64, Clip)>| async move {
                     let mut ticker =
                         tokio::time::interval(Duration::from_millis(poll_ms.max(100)));
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -252,12 +190,7 @@ pub fn watch(poll_ms: u64, capture_images: bool, capture_primary: bool) -> Subsc
                             None
                         };
                         let current_regular = match &content {
-                            Some(Clip::Text { text, .. }) => {
-                                // Mix kind into the hash so a text and an
-                                // image with the same hash cannot collide
-                                // paths.
-                                hash_text(text)
-                            }
+                            Some(Clip::Text { text, html }) => hash_regular_text(text, html.as_deref()),
                             Some(Clip::Image { bytes, .. }) => hash_bytes(bytes),
                             None => 0,
                         };
@@ -272,20 +205,8 @@ pub fn watch(poll_ms: u64, capture_images: bool, capture_primary: bool) -> Subsc
                         if current_regular != baseline_regular {
                             baseline_regular = current_regular;
                             baseline_primary = current_primary;
-                            // New content only: fetch the HTML alternative
-                            // now so steady-state polls stay single-read.
-                            let content = match content {
-                                Some(Clip::Text { text, .. }) => {
-                                    let html = tokio::task::spawn_blocking(read_html)
-                                        .await
-                                        .ok()
-                                        .flatten();
-                                    Some(Clip::Text { text, html })
-                                }
-                                other => other,
-                            };
                             if let Some(content) = content
-                                && output.send(content).await.is_err()
+                                && output.send((epoch, content)).await.is_err()
                             {
                                 break;
                             }
@@ -295,7 +216,7 @@ pub fn watch(poll_ms: u64, capture_images: bool, capture_primary: bool) -> Subsc
                             baseline_primary = current_primary;
                             if let Some(text) = primary
                                 && output
-                                    .send(Clip::Text { text, html: None })
+                                    .send((epoch, Clip::Text { text, html: None }))
                                     .await
                                     .is_err()
                             {

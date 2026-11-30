@@ -25,3 +25,10 @@ copy = Másolás
 show-html = HTML-forrás megjelenítése
 show-text = Formázott szöveg megjelenítése
 time-now = most
+
+pause-capture = Rögzítés szüneteltetése
+purge-history = Teljes előzmény törlése
+confirm-purge-history = A kitűzött elemek és a visszavonási előzmények is törlődjenek?
+cancel-purge-history = Mégse
+purged-history = Előzmények törölve
+purge-history-failed = Nem sikerült a teljes előzményt törölni: { $error }

@@ -152,10 +152,10 @@ Capture:
   history (off by default, toggle in settings). Copies made from Clipit go
   to both the regular clipboard and the primary selection
 - Re-copying the same content moves that row to the top and keeps the pin
-- Ignore patterns: if the text contains a pattern, it is never stored
+- Ignore patterns: skip a text entry if its plain text or raw HTML contains a pattern
 - Hard skips: text over 100 KB, images over 4 MB, non-UTF-8, undecodable
   image data
-- Optional expiry of unpinned rows (1 / 7 / 30 days)
+- Optional expiry of unpinned rows (1 / 7 / 30 days), checked at least once per minute while running
 
 Popup and data:
 
@@ -165,11 +165,11 @@ Popup and data:
 - Image capture on/off, primary-selection capture on/off
 - Export a timestamped folder under `~/Documents`
 
-Settings live in cosmic-config under `dev.clipit.Clipit` (version 2).
+Settings live in cosmic-config under `dev.clipit.Clipit` (version 3).
 
 ## Data and privacy
 
-Clipboard history is a pile of secrets by nature. Passwords, tokens, and one-time codes land here unless you stop them.
+Clipit skips offers marked sensitive with the desktop password-manager hint before reading any payload. Not all applications mark secrets. In Settings → Privacy, turn on **Pause capture** before copying unmarked secrets. The pause lasts until you turn it off or restart the applet.
 
 Stored under `$XDG_DATA_HOME/clipit` (usually `~/.local/share/clipit`):
 
@@ -180,13 +180,13 @@ Stored under `$XDG_DATA_HOME/clipit` (usually `~/.local/share/clipit`):
 
 Files are written `0600`, directories `0700`. On startup Clipit tightens older files that were created with looser permissions. This is not encryption. Anyone who can run as your user can read the files. Other accounts on the machine cannot, if the permissions hold.
 
-Ignore patterns are case-insensitive substrings, not regex, not a password vault. Add words you never want recorded (`password`, `token`, `secret`). Anything you already copied before adding a pattern stays in the file until you delete it.
+Ignore patterns are case-insensitive substrings, not regex or a guarantee that secrets will be recognized. They check plain text and raw HTML, not images, browser-rendered HTML, or existing history. **Clear history** retains pins and clears undo. **Purge all history** in Settings → Data also removes pins and stored images. It does not overwrite freed disk blocks, remove exports or backups, or clear the current system clipboard.
 
 Export writes the same data to `~/Documents/clipit-export-<unix-time>/` with the same owner-only permissions. Treat that folder like the live history.
 
 ## How it works
 
-One libcosmic applet process. A tokio task polls the Wayland clipboard through `wl-clipboard-rs` (wlr-data-control) and pushes new text, HTML, or image bytes into history. Reads stop one byte past the size cap, so a huge clipboard offer cannot fill RAM. HTML is fetched only for brand-new content, so steady-state polling stays a single read per tick.
+One libcosmic applet process. A tokio task polls the Wayland clipboard through Wayland data control and pushes new text, HTML, or image bytes into history. Reads stop one byte past the size cap, so a huge clipboard offer cannot fill RAM. HTML is fetched only for brand-new content, so steady-state polling stays a single read per tick.
 
 Clipit's own copies are hashed and ignored so they do not bounce back into the list. The value on the clipboard when the poller starts is a baseline and is not recorded. Changing poll rate or image capture restarts the poller.
 

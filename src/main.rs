@@ -2,6 +2,7 @@ mod app;
 mod clipboard;
 mod history;
 mod i18n;
+mod selection;
 
 fn main() -> cosmic::iced::Result {
     i18n::localize();

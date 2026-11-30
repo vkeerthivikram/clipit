@@ -25,3 +25,10 @@ copy = कॉपी
 show-html = HTML स्रोत दिखाएँ
 show-text = फ़ॉर्मेट किया टेक्स्ट दिखाएँ
 time-now = अभी
+
+pause-capture = कैप्चर रोकें
+purge-history = पूरा इतिहास मिटाएँ
+confirm-purge-history = पिन किए गए और हाल में हटाए गए आइटम भी मिटाएँ?
+cancel-purge-history = रद्द करें
+purged-history = इतिहास मिटा दिया गया
+purge-history-failed = पूरा इतिहास नहीं मिटाया जा सका: { $error }

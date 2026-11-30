@@ -25,3 +25,10 @@ copy = コピー
 show-html = HTMLソースを表示
 show-text = 整形テキストを表示
 time-now = たった今
+
+pause-capture = 記録を一時停止
+purge-history = 履歴をすべて消去
+confirm-purge-history = 固定した項目と元に戻すための履歴も消去しますか？
+cancel-purge-history = キャンセル
+purged-history = 履歴を消去しました
+purge-history-failed = 履歴を完全に消去できませんでした: { $error }

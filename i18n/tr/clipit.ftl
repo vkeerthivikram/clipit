@@ -25,3 +25,10 @@ copy = Kopyala
 show-html = HTML kaynağını göster
 show-text = Biçimlendirilmiş metni göster
 time-now = şimdi
+
+pause-capture = Kaydı duraklat
+purge-history = Tüm geçmişi sil
+confirm-purge-history = Sabitlenen öğeler ve geri alma geçmişi de silinsin mi?
+cancel-purge-history = İptal
+purged-history = Geçmiş silindi
+purge-history-failed = Geçmişin tamamı silinemedi: { $error }

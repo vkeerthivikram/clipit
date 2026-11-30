@@ -28,3 +28,10 @@ copy = Kopiuj
 show-html = Pokaż źródło HTML
 show-text = Pokaż sformatowany tekst
 time-now = teraz
+
+pause-capture = Wstrzymaj zapisywanie
+purge-history = Wyczyść całą historię
+confirm-purge-history = Usunąć też przypięte elementy i historię cofania?
+cancel-purge-history = Anuluj
+purged-history = Historia wyczyszczona
+purge-history-failed = Nie udało się wyczyścić całej historii: { $error }

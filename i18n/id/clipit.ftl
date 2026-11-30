@@ -25,3 +25,10 @@ copy = Salin
 show-html = Tampilkan sumber HTML
 show-text = Tampilkan teks berformat
 time-now = sekarang
+
+pause-capture = Jeda perekaman
+purge-history = Hapus semua riwayat
+confirm-purge-history = Hapus juga item yang disematkan dan riwayat pengurungan?
+cancel-purge-history = Batal
+purged-history = Riwayat dihapus
+purge-history-failed = Tidak dapat menghapus seluruh riwayat: { $error }

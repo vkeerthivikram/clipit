@@ -25,3 +25,10 @@ copy = คัดลอก
 show-html = แสดงซอร์ส HTML
 show-text = แสดงข้อความจัดรูปแบบ
 time-now = ตอนนี้
+
+pause-capture = หยุดบันทึกชั่วคราว
+purge-history = ล้างประวัติทั้งหมด
+confirm-purge-history = ลบรายการที่ปักหมุดและประวัติการเลิกทำด้วยหรือไม่
+cancel-purge-history = ยกเลิก
+purged-history = ล้างประวัติแล้ว
+purge-history-failed = ไม่สามารถล้างประวัติทั้งหมดได้: { $error }

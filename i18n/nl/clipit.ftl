@@ -31,3 +31,10 @@ copy = Kopiëren
 show-html = HTML-bron tonen
 show-text = Opgemaakte tekst tonen
 time-now = nu
+
+pause-capture = Vastleggen pauzeren
+purge-history = Alle geschiedenis wissen
+confirm-purge-history = Ook vastgezette items en de geschiedenis voor ongedaan maken wissen?
+cancel-purge-history = Annuleren
+purged-history = Geschiedenis gewist
+purge-history-failed = Kon niet alle geschiedenis wissen: { $error }

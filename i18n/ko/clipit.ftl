@@ -25,3 +25,10 @@ copy = 복사
 show-html = HTML 소스 보기
 show-text = 서식 있는 텍스트 보기
 time-now = 방금
+
+pause-capture = 기록 일시 중지
+purge-history = 전체 기록 지우기
+confirm-purge-history = 고정 항목과 실행 취소 기록도 삭제할까요?
+cancel-purge-history = 취소
+purged-history = 기록을 지웠습니다
+purge-history-failed = 기록을 모두 지우지 못했습니다: { $error }

@@ -34,3 +34,10 @@ copy = Copiar
 show-html = Mostrar código HTML
 show-text = Mostrar texto formatado
 time-now = agora
+
+pause-capture = Pausar captura
+purge-history = Apagar todo o histórico
+confirm-purge-history = Apagar também os itens fixados e o histórico de desfazer?
+cancel-purge-history = Cancelar
+purged-history = Histórico apagado
+purge-history-failed = Não foi possível apagar todo o histórico: { $error }

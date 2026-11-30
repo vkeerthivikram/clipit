@@ -34,3 +34,10 @@ copy = Αντιγραφή
 show-html = Προβολή πηγαίου HTML
 show-text = Προβολή μορφοποιημένου κειμένου
 time-now = τώρα
+
+pause-capture = Παύση καταγραφής
+purge-history = Διαγραφή όλου του ιστορικού
+confirm-purge-history = Να διαγραφούν και τα καρφιτσωμένα και τα πρόσφατα διαγραμμένα στοιχεία;
+cancel-purge-history = Ακύρωση
+purged-history = Το ιστορικό διαγράφηκε
+purge-history-failed = Δεν ήταν δυνατή η πλήρης διαγραφή του ιστορικού: { $error }

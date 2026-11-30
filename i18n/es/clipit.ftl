@@ -34,3 +34,10 @@ copy = Copiar
 show-html = Mostrar código HTML
 show-text = Mostrar texto con formato
 time-now = ahora
+
+pause-capture = Pausar captura
+purge-history = Borrar todo el historial
+confirm-purge-history = ¿Borrar también los elementos fijados y el historial de deshacer?
+cancel-purge-history = Cancelar
+purged-history = Historial borrado
+purge-history-failed = No se pudo borrar todo el historial: { $error }

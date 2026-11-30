@@ -29,3 +29,10 @@ copy = Копіювати
 show-html = Показати HTML-код
 show-text = Показати форматований текст
 time-now = зараз
+
+pause-capture = Призупинити запис
+purge-history = Очистити всю історію
+confirm-purge-history = Видалити також закріплені записи й історію скасувань?
+cancel-purge-history = Скасувати
+purged-history = Історію очищено
+purge-history-failed = Не вдалося очистити всю історію: { $error }

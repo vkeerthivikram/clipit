@@ -34,3 +34,10 @@ copy = Kopieren
 show-html = HTML-Quelltext zeigen
 show-text = Formatierten Text zeigen
 time-now = jetzt
+
+pause-capture = Erfassung pausieren
+purge-history = Gesamten Verlauf löschen
+confirm-purge-history = Auch angeheftete Einträge und den Rückgängig-Verlauf löschen?
+cancel-purge-history = Abbrechen
+purged-history = Verlauf gelöscht
+purge-history-failed = Verlauf konnte nicht vollständig gelöscht werden: { $error }

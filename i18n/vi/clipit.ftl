@@ -25,3 +25,10 @@ copy = Sao chép
 show-html = Xem mã nguồn HTML
 show-text = Xem văn bản định dạng
 time-now = bây giờ
+
+pause-capture = Tạm dừng ghi
+purge-history = Xóa toàn bộ lịch sử
+confirm-purge-history = Xóa cả mục đã ghim và lịch sử hoàn tác?
+cancel-purge-history = Hủy
+purged-history = Đã xóa lịch sử
+purge-history-failed = Không thể xóa toàn bộ lịch sử: { $error }

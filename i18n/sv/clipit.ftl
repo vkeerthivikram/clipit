@@ -28,3 +28,10 @@ copy = Kopiera
 show-html = Visa HTML-källkod
 show-text = Visa formaterad text
 time-now = nu
+
+pause-capture = Pausa registrering
+purge-history = Rensa hela historiken
+confirm-purge-history = Ta även bort fästa objekt och ångrahistoriken?
+cancel-purge-history = Avbryt
+purged-history = Historiken rensades
+purge-history-failed = Kunde inte rensa hela historiken: { $error }

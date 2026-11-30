@@ -32,3 +32,10 @@ copy = نسخ
 show-html = إظهار شفرة HTML
 show-text = إظهار النص المنسق
 time-now = الآن
+
+pause-capture = إيقاف الالتقاط مؤقتًا
+purge-history = حذف كل السجل
+confirm-purge-history = حذف العناصر المثبتة وسجل التراجع أيضًا؟
+cancel-purge-history = إلغاء
+purged-history = تم حذف السجل
+purge-history-failed = تعذر حذف السجل بالكامل: { $error }

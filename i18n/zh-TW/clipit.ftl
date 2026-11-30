@@ -25,3 +25,10 @@ copy = 複製
 show-html = 顯示 HTML 原始碼
 show-text = 顯示格式化文字
 time-now = 剛剛
+
+pause-capture = 暫停記錄
+purge-history = 清除所有歷史
+confirm-purge-history = 同時刪除已釘選的項目和復原記錄？
+cancel-purge-history = 取消
+purged-history = 已清除歷史
+purge-history-failed = 無法清除所有歷史: { $error }

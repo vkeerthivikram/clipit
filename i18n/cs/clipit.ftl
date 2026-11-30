@@ -29,3 +29,10 @@ copy = Kopírovat
 show-html = Zobrazit zdroj HTML
 show-text = Zobrazit formátovaný text
 time-now = nyní
+
+pause-capture = Pozastavit záznam
+purge-history = Smazat celou historii
+confirm-purge-history = Smazat i připnuté a nedávno odstraněné položky?
+cancel-purge-history = Zrušit
+purged-history = Historie smazána
+purge-history-failed = Historii se nepodařilo zcela smazat: { $error }

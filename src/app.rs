@@ -25,6 +25,7 @@ const MAX_RENDER: usize = 200;
 const PREVIEW_CHARS: usize = 96;
 const SIZE_PRESETS: [usize; 5] = [50, 100, 250, 500, 1000];
 const POLL_PRESETS: [u64; 4] = [300, 800, 1500, 3000];
+const EXPIRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const EXPIRE_PRESETS: [u64; 4] = [0, 1, 7, 30];
 const EXPANDED_TEXT_HEIGHT: f32 = 160.0;
 const EXPANDED_IMAGE_HEIGHT: f32 = 240.0;
@@ -60,7 +61,12 @@ pub enum Message {
     PopupClosed(Id),
     Escape,
     Config(Config),
-    ClipboardContent(Clip),
+    ClipboardContent(u64, Clip),
+    ExpiryTick,
+    PauseCapture(bool),
+    ArmPurge,
+    CancelPurge,
+    ConfirmPurge,
     Copy(String),
     Copied(Option<u64>),
     Delete(String),
@@ -107,6 +113,11 @@ pub struct App {
     show_settings: bool,
     ignore_input: String,
     export_msg: Option<String>,
+    capture_paused: bool,
+    capture_epoch: u64,
+    retention_dirty: bool,
+    purge_armed: bool,
+    purge_msg: Option<String>,
 }
 
 fn preview_text(entry: &Entry) -> String {
@@ -445,6 +456,19 @@ impl App {
             .on_press(Message::Export)
             .class(theme::Button::Text),
         );
+        if self.purge_armed {
+            data = data
+                .push(widget::text::caption(fl!("confirm-purge-history")))
+                .push(widget::button::text(fl!("purge-history")).on_press(Message::ConfirmPurge))
+                .push(widget::button::text(fl!("cancel-purge-history")).on_press(Message::CancelPurge));
+        } else {
+            data = data.push(
+                widget::button::text(fl!("purge-history")).on_press(Message::ArmPurge),
+            );
+        }
+        if let Some(msg) = &self.purge_msg {
+            data = data.push(widget::text::caption(msg.clone()));
+        }
         if let Some(msg) = &self.export_msg {
             data = data.push(widget::text::caption(msg.clone()));
         }
@@ -543,6 +567,11 @@ impl App {
                         .push(
                             widget::settings::section()
                                 .title(fl!("privacy-section"))
+                                .add(widget::settings::item(
+                                    fl!("pause-capture"),
+                                    widget::toggler(self.capture_paused)
+                                        .on_toggle(Message::PauseCapture),
+                                ))
                                 .add(patterns),
                         )
                         .push(
@@ -558,6 +587,14 @@ impl App {
             .padding(8)
             .width(Length::Fixed(356.0))
             .into()
+    }
+
+    fn apply_retention(&mut self) {
+        let changed = self.history.apply_limits(self.config.expire_days, self.config.history_size);
+        let undo_expired = History::prune_undo(&mut self.last_deleted, self.config.expire_days);
+        if changed || undo_expired || self.retention_dirty {
+            self.retention_dirty = !self.history.save(&self.last_deleted);
+        }
     }
 
     fn copy_entry(&mut self, id: &str) -> Task<cosmic::Action<Message>> {
@@ -705,6 +742,19 @@ fn dbus_service_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
     )
 }
 
+fn expiry_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
+    cosmic::iced::stream::channel(1, |mut sender: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
+        let mut ticker = tokio::time::interval(EXPIRY_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            if sender.send(Message::ExpiryTick).await.is_err() {
+                break;
+            }
+        }
+    })
+}
+
 impl Default for App {
     fn default() -> Self {
         Self {
@@ -722,6 +772,11 @@ impl Default for App {
             show_settings: false,
             ignore_input: String::new(),
             export_msg: None,
+            capture_paused: false,
+            capture_epoch: 0,
+            retention_dirty: false,
+            purge_armed: false,
+            purge_msg: None,
         }
     }
 }
@@ -752,9 +807,8 @@ impl cosmic::Application for App {
             .unwrap_or_default();
 
         let mut history = History::load(&crate::history::data_dir());
-        if history.apply_limits(config.expire_days, config.history_size) {
-            history.save(&[]);
-        }
+        let retention_dirty =
+            history.apply_limits(config.expire_days, config.history_size) && !history.save(&[]);
 
         register_shortcut();
 
@@ -763,6 +817,7 @@ impl cosmic::Application for App {
                 core,
                 config,
                 history,
+                retention_dirty,
                 ..Default::default()
             },
             Task::none(),
@@ -791,17 +846,22 @@ impl cosmic::Application for App {
 
     fn subscription(&self) -> Subscription<Self::Message> {
         let mut subs = vec![
-            clipboard::watch(
-                self.config.poll_ms,
-                self.config.capture_images,
-                self.config.capture_primary,
-            )
-            .map(Message::ClipboardContent),
             self.core
                 .watch_config::<Config>(Self::APP_ID)
                 .map(|update| Message::Config(update.config)),
             Subscription::run(dbus_service_stream),
         ];
+        if !self.capture_paused {
+            subs.push(clipboard::watch(
+                self.config.poll_ms,
+                self.config.capture_images,
+                self.config.capture_primary,
+                self.capture_epoch,
+            ).map(|(epoch, clip)| Message::ClipboardContent(epoch, clip)));
+        }
+        if self.config.expire_days != 0 {
+            subs.push(Subscription::run(expiry_stream));
+        }
 
         // Keyboard navigation while the popup is open. Unlike
         // keyboard::listen(), listen_with() also sees keys the focused
@@ -829,6 +889,7 @@ impl cosmic::Application for App {
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
         match message {
             Message::TogglePopup => {
+                self.purge_armed = false;
                 return if let Some(popup) = self.popup.take() {
                     destroy_popup(popup)
                 } else {
@@ -863,17 +924,25 @@ impl cosmic::Application for App {
                 }
             }
             Message::Escape => {
+                self.purge_armed = false;
                 if let Some(popup) = self.popup.take() {
                     return destroy_popup(popup);
                 }
             }
             Message::Config(config) => {
                 self.config = config;
-                if self.history.apply_limits(self.config.expire_days, self.config.history_size) {
-                    self.history.save(&self.last_deleted);
+                self.apply_retention();
+            }
+            Message::ExpiryTick => self.apply_retention(),
+            Message::PauseCapture(paused) => {
+                if self.capture_paused != paused {
+                    self.capture_epoch = self.capture_epoch.wrapping_add(1);
+                    self.capture_paused = paused;
                 }
             }
-            Message::ClipboardContent(content) => match content {
+            Message::ClipboardContent(epoch, _)
+                if self.capture_paused || epoch != self.capture_epoch => {}
+            Message::ClipboardContent(_, content) => match content {
                 Clip::Text { text, html } => {
                     let hash = clipboard::hash_text(&text);
                     if self.last_set == Some(hash) {
@@ -919,6 +988,7 @@ impl cosmic::Application for App {
                 }
             }
             Message::UndoDelete => {
+                self.apply_retention();
                 if let Some(entry) = self.last_deleted.pop() {
                     self.history.restore(entry);
                     self.history.save(&self.last_deleted);
@@ -944,8 +1014,30 @@ impl cosmic::Application for App {
                 self.write_config();
             }
             Message::ClearHistory => {
+                self.capture_epoch = self.capture_epoch.wrapping_add(1);
                 self.history.clear();
-                self.history.save(&self.last_deleted);
+                self.last_deleted.clear();
+                self.retention_dirty = !self.history.save(&[]);
+            }
+            Message::ArmPurge => {
+                self.purge_armed = true;
+                self.purge_msg = None;
+            }
+            Message::CancelPurge => self.purge_armed = false,
+            Message::ConfirmPurge => {
+                if self.purge_armed {
+                    self.purge_armed = false;
+                    self.capture_epoch = self.capture_epoch.wrapping_add(1);
+                    self.purge_msg = Some(match self.history.purge(&mut self.last_deleted) {
+                        Ok(()) => {
+                            self.retention_dirty = false;
+                            fl!("purged-history")
+                        }
+                        Err(why) => fl!("purge-history-failed", error = why.to_string()),
+                    });
+                    self.expanded = None;
+                    self.selected = None;
+                }
             }
             Message::Search(search) => {
                 self.search = search;
@@ -976,6 +1068,7 @@ impl cosmic::Application for App {
                 }
             }
             Message::ShowSettings(show) => {
+                self.purge_armed = false;
                 self.show_settings = show;
                 self.export_msg = None;
             }
@@ -1000,8 +1093,7 @@ impl cosmic::Application for App {
                 if next != self.config.expire_days {
                     self.config.expire_days = next;
                     self.write_config();
-                    self.history.prune(next);
-                    self.history.save(&self.last_deleted);
+                    self.apply_retention();
                 }
             }
             Message::ToggleImages(enabled) => {
