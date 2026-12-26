@@ -18,8 +18,8 @@ pub const APP_ID: &str = "dev.clipit.Clipit";
 
 /// Do not render more rows than this in the popup; search narrows the rest.
 const MAX_RENDER: usize = 200;
-const PREVIEW_CHARS: usize = 96;
-const SIZE_PRESETS: [usize; 5] = [50, 100, 250, 500, 1000];
+
+const SIZE_PRESETS: [usize; 6] = [50, 100, 250, 500, 1000, 10000];
 const POLL_PRESETS: [u64; 4] = [300, 800, 1500, 3000];
 const EXPIRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 const EXPIRE_PRESETS: [u64; 4] = [0, 1, 7, 30];
@@ -60,6 +60,9 @@ pub enum Message {
     ClipboardContent(u64, Clip),
     ExpiryTick,
     PauseCapture(bool),
+    PauseFor(u64),
+    Conceal,
+    PinSelected,
     ArmPurge,
     CancelPurge,
     ConfirmPurge,
@@ -113,31 +116,19 @@ pub struct App {
     ignore_input: String,
     export_msg: Option<String>,
     capture_paused: bool,
+    resume_at: Option<std::time::Instant>,
+    conceal: bool,
     capture_epoch: u64,
     retention_dirty: bool,
     purge_armed: bool,
     purge_msg: Option<String>,
 }
 
-fn position(rows: &[Entry], id: Option<&str>) -> usize {
+fn position(rows: &[&Entry], id: Option<&str>) -> usize {
     rows.iter()
         .position(|row| Some(row.id.as_str()) == id)
         .unwrap_or_default()
 }
-fn preview_text(entry: &Entry) -> String {
-    match entry.kind {
-        Kind::Image => "[image]".to_string(),
-        Kind::Text => {
-            let first = entry.text.lines().next().unwrap_or_default();
-            let mut preview: String = first.chars().take(PREVIEW_CHARS).collect();
-            if first.chars().count() > PREVIEW_CHARS {
-                preview.push('…');
-            }
-            preview
-        }
-    }
-}
-
 fn localized_time(entry: &Entry) -> String {
     let time = rel_time(entry.ts);
     if time == "now" { fl!("time-now") } else { time }
@@ -161,20 +152,14 @@ fn step_button(id: &str, on_press: Message) -> Element<'static, Message> {
 
 impl App {
     /// Entries visible in the popup (search filter + pin order + render cap).
-    fn visible(&self) -> Vec<Entry> {
+    fn visible(&self) -> Vec<&Entry> {
         let query = self.search.trim().to_lowercase();
         self.history
-            .display()
-            .into_iter()
-            .filter(|e| {
-                query.is_empty()
-                    || e.text.to_lowercase().contains(&query)
-                    || (e.kind == Kind::Image && "[image]".contains(&query))
-            })
+            .ordered()
+            .filter(|e| crate::search::matches(e, &query))
             .take(MAX_RENDER)
             .collect()
     }
-
     fn write_config(&self) {
         if let Ok(context) = cosmic_config::Config::new(APP_ID, Config::VERSION) {
             let _ = self.config.write_entry(&context);
@@ -200,7 +185,7 @@ impl App {
         }
 
         for entry in &visible {
-            if self.expanded.as_deref() == Some(entry.id.as_str()) {
+            if !self.conceal && self.expanded.as_deref() == Some(entry.id.as_str()) {
                 list = list.push(self.expanded_row(entry));
             } else {
                 list = list.push(
@@ -265,10 +250,32 @@ impl App {
                     .width(Length::Fill),
             )
             .push(
+                [
+                    ("≡", ""),
+                    ("★", "is:pinned "),
+                    ("▧", "type:image "),
+                    ("↗", "type:url "),
+                    ("{}", "type:code "),
+                    ("◷", "today "),
+                ]
+                .into_iter()
+                .fold(widget::row::with_capacity(8), |row, (label, q)| {
+                    row.push(widget::button::text(label).on_press(Message::Search(q.into())))
+                })
+                .push(
+                    widget::button::text(if self.conceal { "◉" } else { "◌" })
+                        .on_press(Message::Conceal),
+                )
+                .push_maybe(
+                    self.capture_paused
+                        .then(|| widget::button::text("▶").on_press(Message::PauseCapture(false))),
+                ),
+            )
+            .push(
                 widget::scrollable(list)
                     .id(TextInputId::new("results"))
                     .width(Length::Fill)
-                    .height(Length::Fixed(380.0)),
+                    .height(Length::Fixed(340.0)),
             )
             .push(widget::divider::horizontal::default())
             .push(footer)
@@ -276,25 +283,40 @@ impl App {
             .padding(8)
             // Fixed root size: autosize measures 1x1 when every child is
             // Fill/Shrink, which renders the popup invisibly small.
-            .width(Length::Fixed(356.0));
+            .width(Length::Fixed(400.0));
 
         self.core.applet.popup_container(content).into()
     }
 
     fn preview_row(&self, entry: &Entry, selected: bool) -> Element<'_, Message> {
-        let time = localized_time(entry);
-        let content = match entry.kind {
-            Kind::Image => Element::from(
-                widget::image(image::Handle::from_path(
-                    crate::history::image_path(&crate::history::data_dir(), entry.image.as_deref())
+        let time = format!(
+            "{} · {} {}",
+            crate::search::index(entry).kind,
+            localized_time(entry),
+            entry.name
+        );
+        let content = if self.conceal {
+            Element::from(widget::text::body("••••••"))
+        } else {
+            match entry.kind {
+                Kind::Image => Element::from(
+                    widget::image(image::Handle::from_path(
+                        crate::history::image_path(
+                            &crate::history::data_dir(),
+                            entry.image.as_deref(),
+                        )
                         .unwrap_or_default(),
-                ))
-                .height(Length::Fixed(THUMBNAIL_HEIGHT)),
-            ),
-            Kind::Text => widget::column::with_capacity(2)
-                .push(widget::text::body(preview_text(entry)))
-                .push_maybe((!time.is_empty()).then(|| widget::text::caption(time.clone())))
-                .into(),
+                    ))
+                    .height(Length::Fixed(THUMBNAIL_HEIGHT)),
+                ),
+                Kind::Text => widget::column::with_capacity(2)
+                    .push(widget::text::body(crate::search::preview(
+                        entry,
+                        &self.search,
+                    )))
+                    .push_maybe((!time.is_empty()).then(|| widget::text::caption(time.clone())))
+                    .into(),
+            }
         };
 
         widget::row::with_capacity(4)
@@ -379,7 +401,12 @@ impl App {
                 }
             }
         }
-        let time = localized_time(entry);
+        let time = format!(
+            "{} · {} {}",
+            crate::search::index(entry).kind,
+            localized_time(entry),
+            entry.name
+        );
         let mut actions = widget::row::with_capacity(4).spacing(4);
         actions = actions.push(
             widget::button::text(fl!("copy"))
@@ -587,6 +614,15 @@ impl App {
                                     widget::toggler(self.capture_paused)
                                         .on_toggle(Message::PauseCapture),
                                 ))
+                                .add([5u64, 15, 30, 60].into_iter().fold(
+                                    widget::row::with_capacity(4),
+                                    |r, n| {
+                                        r.push(
+                                            widget::button::text(format!("{n}m"))
+                                                .on_press(Message::PauseFor(n)),
+                                        )
+                                    },
+                                ))
                                 .add(patterns),
                         )
                         .push(
@@ -600,7 +636,7 @@ impl App {
             )
             .spacing(8)
             .padding(8)
-            .width(Length::Fixed(356.0))
+            .width(Length::Fixed(400.0))
             .into()
     }
 
@@ -796,6 +832,8 @@ impl Default for App {
             ignore_input: String::new(),
             export_msg: None,
             capture_paused: false,
+            resume_at: None,
+            conceal: false,
             capture_epoch: 0,
             retention_dirty: false,
             purge_armed: false,
@@ -854,7 +892,11 @@ impl cosmic::Application for App {
     fn view(&self) -> Element<'_, Self::Message> {
         self.core
             .applet
-            .icon_button("edit-paste-symbolic")
+            .icon_button(if self.capture_paused {
+                "media-playback-pause-symbolic"
+            } else {
+                "edit-paste-symbolic"
+            })
             .on_press(Message::TogglePopup)
             .into()
     }
@@ -885,7 +927,7 @@ impl cosmic::Application for App {
                 .map(|(epoch, clip)| Message::ClipboardContent(epoch, clip)),
             );
         }
-        if self.config.expire_days != 0 {
+        if self.config.expire_days != 0 || self.resume_at.is_some() {
             subs.push(Subscription::run(expiry_stream));
         }
 
@@ -893,8 +935,25 @@ impl cosmic::Application for App {
         // keyboard::listen(), listen_with() also sees keys the focused
         // search field consumed (arrow keys). Key events only reach this
         // process while one of its windows has focus, which is the popup.
-        if self.popup.is_some() {
+        if self.popup.is_some() && self.show_settings {
+            subs.push(listen_with(|event, _, _| match event {
+                IcedEvent::Keyboard(KeyEvent::KeyPressed {
+                    key: Key::Named(Named::Escape),
+                    ..
+                }) => Some(Message::Escape),
+                _ => None,
+            }));
+        } else if self.popup.is_some() {
             subs.push(listen_with(|event, _status, _window| match event {
+                IcedEvent::Keyboard(KeyEvent::KeyPressed {
+                    key: Key::Character(c),
+                    modifiers,
+                    ..
+                }) if modifiers.control() => match c.as_str() {
+                    "z" => Some(Message::UndoDelete),
+                    "p" => Some(Message::PinSelected),
+                    _ => None,
+                },
                 IcedEvent::Keyboard(KeyEvent::KeyPressed {
                     key: Key::Named(name),
                     modifiers,
@@ -976,8 +1035,29 @@ impl cosmic::Application for App {
                 self.config = config;
                 self.apply_retention();
             }
-            Message::ExpiryTick => self.apply_retention(),
+            Message::ExpiryTick => {
+                self.apply_retention();
+                if self
+                    .resume_at
+                    .is_some_and(|t| t <= std::time::Instant::now())
+                {
+                    return self.update(Message::PauseCapture(false));
+                }
+            }
+            Message::PauseFor(n) => {
+                let task = self.update(Message::PauseCapture(true));
+                self.resume_at =
+                    Some(std::time::Instant::now() + std::time::Duration::from_secs(n * 60));
+                return task;
+            }
+            Message::Conceal => self.conceal = !self.conceal,
+            Message::PinSelected => {
+                if let Some(id) = self.selected.clone() {
+                    return self.update(Message::TogglePin(id));
+                }
+            }
             Message::PauseCapture(paused) => {
+                self.resume_at = None;
                 if self.capture_paused != paused {
                     self.capture_epoch = self.capture_epoch.wrapping_add(1);
                     self.capture_paused = paused;

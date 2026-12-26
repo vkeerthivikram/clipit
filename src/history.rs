@@ -31,6 +31,12 @@ pub struct Entry {
     #[serde(default)]
     pub id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub tags: String,
+    #[serde(skip)]
+    pub index: std::sync::OnceLock<crate::search::Index>,
     /// Plain-HTML alternative, when the source app offered text/html.
     #[serde(default)]
     pub html: Option<String>,
@@ -234,6 +240,9 @@ impl History {
         }
         let id = hash_hex(text.as_bytes());
         self.insert(Entry {
+            name: String::new(),
+            tags: String::new(),
+            index: Default::default(),
             id,
             text,
             html,
@@ -266,6 +275,9 @@ impl History {
             return false;
         }
         self.insert(Entry {
+            name: String::new(),
+            tags: String::new(),
+            index: Default::default(),
             id,
             text: String::new(),
             html: None,
@@ -350,6 +362,12 @@ impl History {
     }
 
     /// Display order: pinned first (most recent first inside each group).
+    pub fn ordered(&self) -> impl Iterator<Item = &Entry> {
+        self.entries
+            .iter()
+            .filter(|e| e.pinned)
+            .chain(self.entries.iter().filter(|e| !e.pinned))
+    }
     pub fn display(&self) -> Vec<Entry> {
         let mut entries = self.entries.clone();
         entries.sort_by_key(|e| !e.pinned);

@@ -93,57 +93,53 @@ fn read_primary_text() -> Option<String> {
     }
 }
 
-/// Places text or image bytes on the regular clipboard, and mirrors them
-/// onto the primary selection so middle-click paste uses the same content.
-/// The copy helper serves the selection in a detached child, so the content
-/// survives this process exiting. Rich text entries offer both text/plain
-/// and text/html.
+/// Wait until the regular offer is visible on an independent data-control
+/// connection. Do not read a competing owner's clipboard to confirm ownership.
 pub fn set_clipboard(content: &Clip) -> bool {
     use wl_clipboard_rs::copy::ClipboardType;
-
-    if let Err(why) = copy_to(ClipboardType::Regular, content) {
-        eprintln!("clipit: cannot set clipboard: {why}");
+    static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let marker = format!(
+        "application/x-clipit-owner-{}-{}",
+        std::process::id(),
+        SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    if copy_to(ClipboardType::Regular, content, &marker).is_err() {
         return false;
     }
-    let mirror = content.clone();
-    std::thread::spawn(move || {
-        if let Err(why) = copy_to(ClipboardType::Primary, &mirror) {
-            eprintln!("clipit: cannot set primary selection: {why}");
+    for _ in 0..8 {
+        if crate::selection::owns(&marker) {
+            let _ = copy_to(ClipboardType::Primary, content, &marker);
+            return true;
         }
-    });
-    true
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    false
 }
-
 fn copy_to(
     clipboard: wl_clipboard_rs::copy::ClipboardType,
     content: &Clip,
+    marker: &str,
 ) -> Result<(), wl_clipboard_rs::copy::Error> {
     use wl_clipboard_rs::copy::{MimeSource, MimeType, Options, Source};
-
     let mut options = Options::new();
     options.clipboard(clipboard);
+    let source = |bytes: &[u8], mime_type| MimeSource {
+        source: Source::Bytes(bytes.to_vec().into_boxed_slice()),
+        mime_type,
+    };
+    let mut sources = vec![source(b"1", MimeType::Specific(marker.into()))];
     match content {
-        Clip::Text { text, html } => match html {
-            Some(html) => options.copy_multi(vec![
-                MimeSource {
-                    source: Source::Bytes(text.clone().into_bytes().into_boxed_slice()),
-                    mime_type: MimeType::Text,
-                },
-                MimeSource {
-                    source: Source::Bytes(html.clone().into_bytes().into_boxed_slice()),
-                    mime_type: MimeType::Specific("text/html".to_string()),
-                },
-            ]),
-            None => options.copy(
-                Source::Bytes(text.clone().into_bytes().into_boxed_slice()),
-                MimeType::Text,
-            ),
-        },
-        Clip::Image { bytes, format } => options.copy(
-            Source::Bytes(bytes.clone().into_boxed_slice()),
-            MimeType::Specific(format.mime().to_string()),
-        ),
+        Clip::Text { text, html } => {
+            sources.push(source(text.as_bytes(), MimeType::Text));
+            if let Some(h) = html {
+                sources.push(source(h.as_bytes(), MimeType::Specific("text/html".into())));
+            }
+        }
+        Clip::Image { bytes, format } => {
+            sources.push(source(bytes, MimeType::Specific(format.mime().into())))
+        }
     }
+    options.copy_multi(sources)
 }
 
 /// Emits new clipboard content every time it changes, and (when enabled)
@@ -164,6 +160,27 @@ pub fn watch(
             cosmic::iced::stream::channel(
                 4,
                 move |mut output: futures::channel::mpsc::Sender<(u64, Clip)>| async move {
+                    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+                    tokio::task::spawn_blocking(move || {
+                        crate::selection::events(capture_primary, capture_images, tx)
+                    });
+                    while let Some(payload) = rx.recv().await {
+                        let clip = match payload {
+                            crate::selection::Payload::Text { text, html } => {
+                                Clip::Text { text, html }
+                            }
+                            crate::selection::Payload::Image(bytes) => {
+                                let Some(format) = sniff_format(&bytes) else {
+                                    continue;
+                                };
+                                Clip::Image { bytes, format }
+                            }
+                        };
+                        if output.send((epoch, clip)).await.is_err() {
+                            return;
+                        }
+                    }
+                    // Data-control stream failed. Re-establish a polling baseline.
                     let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms.max(100)));
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     // 0 means "no content on the clipboard".
@@ -202,13 +219,11 @@ pub fn watch(
                         }
                         if current_regular != baseline_regular {
                             baseline_regular = current_regular;
-                            baseline_primary = current_primary;
                             if let Some(content) = content
                                 && output.send((epoch, content)).await.is_err()
                             {
                                 break;
                             }
-                            continue;
                         }
                         if current_primary != baseline_primary {
                             baseline_primary = current_primary;

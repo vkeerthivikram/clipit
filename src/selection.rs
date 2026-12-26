@@ -51,6 +51,8 @@ struct State {
     mime: HashMap<ObjectId, Vec<String>>,
     regular: Option<Offer>,
     primary: Option<Offer>,
+    events: Vec<(bool, Offer)>,
+    finished: bool,
 }
 
 delegate_noop!(State: ignore WlSeat);
@@ -78,10 +80,10 @@ macro_rules! dispatch_selection {
             ) {
                 use $device_module::Event;
                 match event {
-                    Event::Selection { id } => state.regular = id.map(Offer::$variant),
-                    Event::PrimarySelection { id } => state.primary = id.map(Offer::$variant),
+                    Event::Selection { id } => {state.regular = id.map(Offer::$variant);if let Some(o)=state.regular.clone(){state.events.push((false,o));}},
+                    Event::PrimarySelection { id } => {state.primary = id.map(Offer::$variant);if let Some(o)=state.primary.clone(){state.events.push((true,o));}},
                     Event::Finished => {
-                        state.regular = None;
+                        state.finished=true;state.regular = None;
                         state.primary = None;
                     }
                     _ => {}
@@ -159,7 +161,7 @@ pub enum Payload {
     Image(Vec<u8>),
 }
 
-pub fn read(primary: bool, capture_images: bool) -> Option<Payload> {
+fn connect(primary: bool) -> Option<(wayland_client::EventQueue<State>, State)> {
     let connection = Connection::connect_to_env().ok()?;
     let (globals, mut queue) = registry_queue_init::<State>(&connection).ok()?;
     let handle = queue.handle();
@@ -182,16 +184,83 @@ pub fn read(primary: bool, capture_images: bool) -> Option<Payload> {
         manager.get_data_device(&seat, &handle, ());
     }
     queue.roundtrip(&mut state).ok()?;
+    Some((queue, state))
+}
+
+pub fn owns(marker: &str) -> bool {
+    let Some((_, state)) = connect(false) else {
+        return false;
+    };
+    state
+        .regular
+        .and_then(|o| state.mime.get(&o.id()))
+        .is_some_and(|types| types.iter().any(|t| t == marker))
+}
+
+pub fn events(primary: bool, images: bool, tx: tokio::sync::mpsc::Sender<Payload>) -> Option<()> {
+    let (mut queue, mut state) = connect(primary)?;
+    // Never transfer the initial selection (including on resume).
+    let mut baseline = true;
+    while !state.finished && !tx.is_closed() {
+        for (is_primary, offer) in std::mem::take(&mut state.events) {
+            let types = state.mime.remove(&offer.id()).unwrap_or_default();
+            if !baseline
+                && (!is_primary || primary)
+                && !tx.is_closed()
+                && let Some(payload) = transfer(&queue, &offer, &types, is_primary, images)
+            {
+                tx.blocking_send(payload).ok()?;
+            }
+            match offer {
+                Offer::Ext(o) => o.destroy(),
+                Offer::Wlr(o) => o.destroy(),
+            }
+        }
+        baseline = false;
+        queue.flush().ok()?;
+        if let Some(guard) = queue.prepare_read() {
+            let timeout = Timespec {
+                tv_sec: 1,
+                tv_nsec: 0,
+            };
+            let mut fds = [PollFd::from_borrowed_fd(
+                guard.connection_fd(),
+                PollFlags::IN,
+            )];
+            if poll(&mut fds, Some(&timeout)).ok()? == 0 {
+                continue;
+            }
+            guard.read().ok()?;
+        }
+        queue.dispatch_pending(&mut state).ok()?;
+    }
+    Some(())
+}
+pub fn read(primary: bool, capture_images: bool) -> Option<Payload> {
+    let (queue, mut state) = connect(primary)?;
     let offer = if primary {
         state.primary.clone()?
     } else {
         state.regular.clone()?
     };
     let types = state.mime.remove(&offer.id())?;
-    if sensitive(&types) {
+    transfer(&queue, &offer, &types, primary, capture_images)
+}
+fn transfer(
+    queue: &wayland_client::EventQueue<State>,
+    offer: &Offer,
+    types: &[String],
+    primary: bool,
+    capture_images: bool,
+) -> Option<Payload> {
+    if sensitive(types)
+        || types
+            .iter()
+            .any(|t| t.starts_with("application/x-clipit-owner-"))
+    {
         return None;
     }
-    let (mime, html, limit, is_text) = if let Some(mime) = text_type(&types) {
+    let (mime, html, limit, is_text) = if let Some(mime) = text_type(types) {
         let html = if primary {
             None
         } else {
@@ -224,7 +293,7 @@ pub fn read(primary: bool, capture_images: bool) -> Option<Payload> {
         Some(mime) => Some(start(mime)?),
         None => None,
     };
-    queue.roundtrip(&mut state).ok()?;
+    queue.flush().ok()?;
     let deadline = Instant::now() + TRANSFER_TIMEOUT;
     let bytes = read_bounded(&mut data, limit, deadline).ok()?;
     if is_text {
