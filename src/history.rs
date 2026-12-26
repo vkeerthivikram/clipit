@@ -152,7 +152,9 @@ impl History {
     /// Returns false when a write or image cleanup needs to be retried.
     pub fn save(&self, undo: &[Entry]) -> bool {
         // A read-only secondary instance does not own the persistent snapshot.
-        let Some(storage) = &self.storage else { return true };
+        let Some(storage) = &self.storage else {
+            return true;
+        };
         match Self::write_snapshot(storage, &self.entries)
             .and_then(|()| self.remove_orphan_images(undo))
         {
@@ -176,16 +178,24 @@ impl History {
     }
 
     fn remove_orphan_images(&self, undo: &[Entry]) -> io::Result<()> {
-        let Some(storage) = &self.storage else { return Ok(()) };
+        let Some(storage) = &self.storage else {
+            return Ok(());
+        };
         let dir = storage.dir.join("images");
         match dir.symlink_metadata() {
             Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid image directory")),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid image directory",
+                ));
+            }
             Err(why) if why.kind() == io::ErrorKind::NotFound => return Ok(()),
             Err(why) => return Err(why),
         }
         let files = fs::read_dir(dir)?;
-        let retained: HashSet<_> = self.entries
+        let retained: HashSet<_> = self
+            .entries
             .iter()
             .chain(undo)
             .filter_map(|entry| entry.image.as_deref())
@@ -210,23 +220,16 @@ impl History {
     /// Add text as the newest entry, unless it matches an ignore pattern.
     /// `html` is the optional text/html alternative from the same copy.
     /// Returns whether the entry was recorded.
-    pub fn add_text(
-        &mut self,
-        text: String,
-        html: Option<String>,
-        ignore: &[String],
-    ) -> bool {
+    pub fn add_text(&mut self, text: String, html: Option<String>, ignore: &[String]) -> bool {
         let lower = text.to_lowercase();
         let lower_html = html.as_deref().map(str::to_lowercase);
-        if ignore
-            .iter()
-            .filter(|p| !p.trim().is_empty())
-            .any(|p| {
-                let pattern = p.trim().to_lowercase();
-                lower.contains(&pattern)
-                    || lower_html.as_ref().is_some_and(|html| html.contains(&pattern))
-            })
-        {
+        if ignore.iter().filter(|p| !p.trim().is_empty()).any(|p| {
+            let pattern = p.trim().to_lowercase();
+            lower.contains(&pattern)
+                || lower_html
+                    .as_ref()
+                    .is_some_and(|html| html.contains(&pattern))
+        }) {
             return false;
         }
         let id = hash_hex(text.as_bytes());
@@ -385,7 +388,11 @@ fn is_clipit_image(name: &str) -> bool {
 
 pub fn image_path(dir: &std::path::Path, file: Option<&str>) -> Option<PathBuf> {
     let file = file?;
-    if std::path::Path::new(file).file_name().and_then(|n| n.to_str()) != Some(file) {
+    if std::path::Path::new(file)
+        .file_name()
+        .and_then(|n| n.to_str())
+        != Some(file)
+    {
         return None;
     }
     Some(dir.join("images").join(file))
@@ -561,7 +568,9 @@ mod tests {
         let mut history = History::default();
         let patterns = ["privacy label".to_owned()];
         assert!(!history.add_text(
-            "visible text".into(), Some("<b>Privacy Label</b>".into()), &patterns,
+            "visible text".into(),
+            Some("<b>Privacy Label</b>".into()),
+            &patterns,
         ));
         assert_eq!(history.total(), 0);
     }
@@ -628,8 +637,14 @@ mod tests {
         let dir = TestDir::new();
         let file = dir.0.join("probe.json");
         write_private(&file, b"{}").unwrap();
-        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
-        assert_eq!(std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
     }
 
     #[test]
@@ -696,7 +711,12 @@ mod tests {
             assert!(history.add_image(bytes, "png"));
         }
         history.toggle_pin(&hash_hex(b"pinned"));
-        history.entries.iter_mut().find(|e| e.id == hash_hex(b"old")).unwrap().ts = 1;
+        history
+            .entries
+            .iter_mut()
+            .find(|e| e.id == hash_hex(b"old"))
+            .unwrap()
+            .ts = 1;
         let deleted = history.delete(&hash_hex(b"undo")).unwrap();
         history.save(std::slice::from_ref(&deleted));
         assert!(history.apply_limits(1, 1));

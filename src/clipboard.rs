@@ -1,5 +1,5 @@
 use cosmic::iced::futures::SinkExt;
-use cosmic::iced::{futures, Subscription};
+use cosmic::iced::{Subscription, futures};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
@@ -71,14 +71,8 @@ pub fn sniff_format(bytes: &[u8]) -> Option<ImageFormat> {
 /// Content read from the clipboard.
 #[derive(Debug, Clone)]
 pub enum Clip {
-    Text {
-        text: String,
-        html: Option<String>,
-    },
-    Image {
-        bytes: Vec<u8>,
-        format: ImageFormat,
-    },
+    Text { text: String, html: Option<String> },
+    Image { bytes: Vec<u8>, format: ImageFormat },
 }
 
 fn read_clipboard(capture_images: bool) -> Option<Clip> {
@@ -104,22 +98,27 @@ fn read_primary_text() -> Option<String> {
 /// The copy helper serves the selection in a detached child, so the content
 /// survives this process exiting. Rich text entries offer both text/plain
 /// and text/html.
-pub fn set_clipboard(content: &Clip) {
+pub fn set_clipboard(content: &Clip) -> bool {
     use wl_clipboard_rs::copy::ClipboardType;
 
     if let Err(why) = copy_to(ClipboardType::Regular, content) {
         eprintln!("clipit: cannot set clipboard: {why}");
+        return false;
     }
-    if let Err(why) = copy_to(ClipboardType::Primary, content) {
-        eprintln!("clipit: cannot set primary selection: {why}");
-    }
+    let mirror = content.clone();
+    std::thread::spawn(move || {
+        if let Err(why) = copy_to(ClipboardType::Primary, &mirror) {
+            eprintln!("clipit: cannot set primary selection: {why}");
+        }
+    });
+    true
 }
 
 fn copy_to(
     clipboard: wl_clipboard_rs::copy::ClipboardType,
     content: &Clip,
 ) -> Result<(), wl_clipboard_rs::copy::Error> {
-    use wl_clipboard_rs::copy::{MimeType, MimeSource, Options, Source};
+    use wl_clipboard_rs::copy::{MimeSource, MimeType, Options, Source};
 
     let mut options = Options::new();
     options.clipboard(clipboard);
@@ -165,8 +164,7 @@ pub fn watch(
             cosmic::iced::stream::channel(
                 4,
                 move |mut output: futures::channel::mpsc::Sender<(u64, Clip)>| async move {
-                    let mut ticker =
-                        tokio::time::interval(Duration::from_millis(poll_ms.max(100)));
+                    let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms.max(100)));
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                     // 0 means "no content on the clipboard".
                     let mut baseline_regular: u64 = 0;
@@ -175,12 +173,11 @@ pub fn watch(
 
                     loop {
                         ticker.tick().await;
-                        let content = tokio::task::spawn_blocking(move || {
-                            read_clipboard(capture_images)
-                        })
-                        .await
-                        .ok()
-                        .flatten();
+                        let content =
+                            tokio::task::spawn_blocking(move || read_clipboard(capture_images))
+                                .await
+                                .ok()
+                                .flatten();
                         let primary = if capture_primary {
                             tokio::task::spawn_blocking(read_primary_text)
                                 .await
@@ -190,12 +187,13 @@ pub fn watch(
                             None
                         };
                         let current_regular = match &content {
-                            Some(Clip::Text { text, html }) => hash_regular_text(text, html.as_deref()),
+                            Some(Clip::Text { text, html }) => {
+                                hash_regular_text(text, html.as_deref())
+                            }
                             Some(Clip::Image { bytes, .. }) => hash_bytes(bytes),
                             None => 0,
                         };
-                        let current_primary =
-                            primary.as_deref().map_or(0, hash_text);
+                        let current_primary = primary.as_deref().map_or(0, hash_text);
                         if !initialized {
                             initialized = true;
                             baseline_regular = current_regular;

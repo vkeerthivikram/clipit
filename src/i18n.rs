@@ -1,4 +1,4 @@
-use i18n_embed::fluent::{fluent_language_loader, FluentLanguageLoader};
+use i18n_embed::fluent::{FluentLanguageLoader, fluent_language_loader};
 use i18n_embed::{DefaultLocalizer, DesktopLanguageRequester, LanguageLoader, Localizer};
 use rust_embed::RustEmbed;
 use std::sync::LazyLock;
@@ -42,7 +42,7 @@ macro_rules! fl {
 
 #[cfg(test)]
 mod tests {
-    use super::{fluent_language_loader, DefaultLocalizer, FluentLanguageLoader, Localizations};
+    use super::{DefaultLocalizer, FluentLanguageLoader, Localizations, fluent_language_loader};
     use i18n_embed::{LanguageLoader, Localizer};
 
     fn strip(s: String) -> String {

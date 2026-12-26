@@ -1,22 +1,18 @@
-use cosmic::cosmic_config::{self, cosmic_config_derive::CosmicConfigEntry, CosmicConfigEntry};
+use cosmic::cosmic_config::{self, CosmicConfigEntry, cosmic_config_derive::CosmicConfigEntry};
 use cosmic::iced::core::widget::Id as TextInputId;
-use cosmic::iced::event::{listen_with, Event as IcedEvent};
+use cosmic::iced::event::{Event as IcedEvent, listen_with};
 use cosmic::iced::futures::SinkExt;
-use cosmic::iced::keyboard::{key::Named, Event as KeyEvent, Key};
-use cosmic::iced::platform_specific::shell::wayland::commands::popup::{
-    destroy_popup, get_popup,
-};
+use cosmic::iced::keyboard::{Event as KeyEvent, Key, key::Named};
+use cosmic::iced::platform_specific::shell::wayland::commands::popup::{destroy_popup, get_popup};
 use cosmic::iced::{Alignment, Length, Limits, Subscription};
-use cosmic::iced::{window::Id, Task};
+use cosmic::iced::{Task, window::Id};
 use cosmic::widget::{self, icon, image, text_input};
-use cosmic::{theme, Element};
+use cosmic::{Element, theme};
 use std::io::Read;
 
 use crate::clipboard::{self, Clip};
-use crate::history::{
-    ensure_private_dir, rel_time, write_private, Entry, History, Kind,
-};
 use crate::fl;
+use crate::history::{Entry, History, Kind, ensure_private_dir, rel_time, write_private};
 
 pub const APP_ID: &str = "dev.clipit.Clipit";
 
@@ -77,7 +73,8 @@ pub enum Message {
     Search(String),
     NavUp,
     NavDown,
-    Activate,
+    Activate(bool),
+    Retry,
     ShowSettings(bool),
     HistorySize(i32),
     PollRate(i32),
@@ -106,8 +103,10 @@ pub struct App {
     expanded: Option<String>,
     /// Whether the expanded entry shows its HTML source instead of text.
     expanded_html: bool,
-    /// Index into the visible list highlighted via keyboard navigation.
-    selected: Option<usize>,
+    /// Stable history ID selected by keyboard or mouse.
+    selected: Option<String>,
+    pending: Option<(String, Option<Id>)>,
+    retry: Option<(String, bool)>,
     /// Recently deleted entries for undo, newest delete first.
     last_deleted: Vec<Entry>,
     show_settings: bool,
@@ -120,6 +119,11 @@ pub struct App {
     purge_msg: Option<String>,
 }
 
+fn position(rows: &[Entry], id: Option<&str>) -> usize {
+    rows.iter()
+        .position(|row| Some(row.id.as_str()) == id)
+        .unwrap_or_default()
+}
 fn preview_text(entry: &Entry) -> String {
     match entry.kind {
         Kind::Image => "[image]".to_string(),
@@ -136,15 +140,14 @@ fn preview_text(entry: &Entry) -> String {
 
 fn localized_time(entry: &Entry) -> String {
     let time = rel_time(entry.ts);
-    if time == "now" {
-        fl!("time-now")
-    } else {
-        time
-    }
+    if time == "now" { fl!("time-now") } else { time }
 }
 
 fn cycle<T: Copy + PartialEq + PartialOrd>(presets: &[T], current: T, direction: i32) -> T {
-    let idx = presets.iter().position(|p| *p >= current).unwrap_or(presets.len() - 1);
+    let idx = presets
+        .iter()
+        .position(|p| *p >= current)
+        .unwrap_or(presets.len() - 1);
     let next = (idx as i32 + direction).clamp(0, presets.len() as i32 - 1);
     presets[next as usize]
 }
@@ -196,11 +199,16 @@ impl App {
             );
         }
 
-        for (idx, entry) in visible.iter().enumerate() {
+        for entry in &visible {
             if self.expanded.as_deref() == Some(entry.id.as_str()) {
                 list = list.push(self.expanded_row(entry));
             } else {
-                list = list.push(self.preview_row(entry, self.selected == Some(idx)));
+                list = list.push(
+                    widget::container(
+                        self.preview_row(entry, self.selected.as_ref() == Some(&entry.id)),
+                    )
+                    .height(Length::Fixed(72.0)),
+                );
             }
         }
 
@@ -208,10 +216,18 @@ impl App {
             "stats",
             items = self.history.total(),
             pinned = self.history.pinned_count(),
-        )
-        ;
+        );
 
         let mut footer = widget::row::with_capacity(5)
+            .push_maybe(
+                self.retry
+                    .as_ref()
+                    .filter(|_| self.pending.is_none())
+                    .map(|_| {
+                        widget::button::text(format!("⚠ ↻ {}", fl!("copy")))
+                            .on_press(Message::Retry)
+                    }),
+            )
             .push(widget::text::caption(stats))
             .push(widget::space::horizontal().width(Length::Fill))
             .align_y(Alignment::Center)
@@ -219,7 +235,9 @@ impl App {
         if !self.last_deleted.is_empty() {
             footer = footer.push(
                 widget::button::custom(
-                    icon::from_name("edit-undo-symbolic").size(14).symbolic(true),
+                    icon::from_name("edit-undo-symbolic")
+                        .size(14)
+                        .symbolic(true),
                 )
                 .on_press(Message::UndoDelete)
                 .class(theme::Button::Text),
@@ -248,6 +266,7 @@ impl App {
             )
             .push(
                 widget::scrollable(list)
+                    .id(TextInputId::new("results"))
                     .width(Length::Fill)
                     .height(Length::Fixed(380.0)),
             )
@@ -266,20 +285,15 @@ impl App {
         let time = localized_time(entry);
         let content = match entry.kind {
             Kind::Image => Element::from(
-                widget::image(
-                    image::Handle::from_path(crate::history::image_path(
-                        &crate::history::data_dir(),
-                        entry.image.as_deref(),
-                    )
-                    .unwrap_or_default()),
-                )
+                widget::image(image::Handle::from_path(
+                    crate::history::image_path(&crate::history::data_dir(), entry.image.as_deref())
+                        .unwrap_or_default(),
+                ))
                 .height(Length::Fixed(THUMBNAIL_HEIGHT)),
             ),
             Kind::Text => widget::column::with_capacity(2)
                 .push(widget::text::body(preview_text(entry)))
-                .push_maybe(
-                    (!time.is_empty()).then(|| widget::text::caption(time.clone())),
-                )
+                .push_maybe((!time.is_empty()).then(|| widget::text::caption(time.clone())))
                 .into(),
         };
 
@@ -388,7 +402,9 @@ impl App {
         );
         actions = actions.push(
             widget::button::custom(
-                icon::from_name("edit-delete-symbolic").size(16).symbolic(true),
+                icon::from_name("edit-delete-symbolic")
+                    .size(16)
+                    .symbolic(true),
             )
             .on_press(Message::Delete(entry.id.clone()))
             .class(theme::Button::Text),
@@ -434,22 +450,20 @@ impl App {
                         .on_submit(|_| Message::IgnoreAdd)
                         .width(Length::Fill),
                 )
-                .push(step_button(
-                    "list-add-symbolic",
-                    Message::IgnoreAdd,
-                ))
+                .push(step_button("list-add-symbolic", Message::IgnoreAdd))
                 .align_y(Alignment::Center),
         );
-        patterns = patterns.push(
-            widget::text::caption(fl!("ignore-hint"))
-                .width(Length::Fill),
-        );
+        patterns = patterns.push(widget::text::caption(fl!("ignore-hint")).width(Length::Fill));
 
         let mut data = widget::column::with_capacity(3).spacing(4);
         data = data.push(
             widget::button::custom(
                 widget::row::with_capacity(2)
-                    .push(icon::from_name("document-save-symbolic").size(14).symbolic(true))
+                    .push(
+                        icon::from_name("document-save-symbolic")
+                            .size(14)
+                            .symbolic(true),
+                    )
                     .push(widget::text::body(fl!("export-history")))
                     .spacing(8),
             )
@@ -460,11 +474,13 @@ impl App {
             data = data
                 .push(widget::text::caption(fl!("confirm-purge-history")))
                 .push(widget::button::text(fl!("purge-history")).on_press(Message::ConfirmPurge))
-                .push(widget::button::text(fl!("cancel-purge-history")).on_press(Message::CancelPurge));
+                .push(
+                    widget::button::text(fl!("cancel-purge-history"))
+                        .on_press(Message::CancelPurge),
+                );
         } else {
-            data = data.push(
-                widget::button::text(fl!("purge-history")).on_press(Message::ArmPurge),
-            );
+            data =
+                data.push(widget::button::text(fl!("purge-history")).on_press(Message::ArmPurge));
         }
         if let Some(msg) = &self.purge_msg {
             data = data.push(widget::text::caption(msg.clone()));
@@ -476,8 +492,7 @@ impl App {
             "stats",
             items = self.history.total(),
             pinned = self.history.pinned_count(),
-        )
-        ));
+        )));
 
         widget::column::with_capacity(6)
             .push(
@@ -590,73 +605,76 @@ impl App {
     }
 
     fn apply_retention(&mut self) {
-        let changed = self.history.apply_limits(self.config.expire_days, self.config.history_size);
+        let changed = self
+            .history
+            .apply_limits(self.config.expire_days, self.config.history_size);
         let undo_expired = History::prune_undo(&mut self.last_deleted, self.config.expire_days);
         if changed || undo_expired || self.retention_dirty {
             self.retention_dirty = !self.history.save(&self.last_deleted);
         }
     }
 
-    fn copy_entry(&mut self, id: &str) -> Task<cosmic::Action<Message>> {
+    fn copy_entry(&mut self, id: &str, plain: bool) -> Task<cosmic::Action<Message>> {
         let Some(entry) = self.history.get(id).cloned() else {
             return Task::none();
         };
+        if self.pending.is_some() {
+            return Task::none();
+        }
+        self.selected = Some(id.to_owned());
+        self.retry = Some((id.to_owned(), plain));
         let task = match entry.kind {
             Kind::Text => {
                 let hash = clipboard::hash_text(&entry.text);
                 let clip = Clip::Text {
                     text: entry.text.clone(),
-                    html: entry.html.clone(),
+                    html: if plain { None } else { entry.html.clone() },
                 };
-                tokio::task::spawn_blocking(move || {
-                    clipboard::set_clipboard(&clip);
-                    Some(hash)
-                })
+                tokio::task::spawn_blocking(move || clipboard::set_clipboard(&clip).then_some(hash))
             }
             Kind::Image => {
-                let Some(path) = crate::history::image_path(
-                    &crate::history::data_dir(),
-                    entry.image.as_deref(),
-                ) else {
+                let Some(path) =
+                    crate::history::image_path(&crate::history::data_dir(), entry.image.as_deref())
+                else {
                     return Task::none();
                 };
                 // Hold the file open in case a history change removes the path
                 // before the clipboard task reads it.
                 let file = std::fs::File::open(path);
-                tokio::task::spawn_blocking(move || match file.and_then(|mut file| {
-                    let mut bytes = Vec::new();
-                    file.read_to_end(&mut bytes)?;
-                    Ok(bytes)
-                }) {
-                    Ok(bytes) => {
-                        let hash = clipboard::hash_bytes(&bytes);
-                        let format =
-                            clipboard::sniff_format(&bytes).unwrap_or(clipboard::ImageFormat::Png);
-                        clipboard::set_clipboard(&Clip::Image { bytes, format });
-                        Some(hash)
-                    }
-                    Err(why) => {
-                        eprintln!("clipit: cannot read image: {why}");
-                        None
+                tokio::task::spawn_blocking(move || {
+                    match file.and_then(|file| {
+                        let mut bytes = Vec::new();
+                        file.take(crate::history::MAX_IMAGE_BYTES as u64 + 1)
+                            .read_to_end(&mut bytes)?;
+                        Ok(bytes)
+                    }) {
+                        Ok(bytes) => {
+                            let hash = clipboard::hash_bytes(&bytes);
+                            if bytes.len() > crate::history::MAX_IMAGE_BYTES {
+                                return None;
+                            }
+                            let format = clipboard::sniff_format(&bytes)?;
+                            clipboard::set_clipboard(&Clip::Image { bytes, format }).then_some(hash)
+                        }
+                        Err(why) => {
+                            eprintln!("clipit: cannot read image: {why}");
+                            None
+                        }
                     }
                 })
             }
         };
-        self.history.restore(entry);
-        self.history.trim(self.config.history_size);
-        self.history.save(&self.last_deleted);
-
-        let mut tasks = vec![Task::perform(
-            async move {
-                let hash = task.await.ok().flatten();
-                Message::Copied(hash)
-            },
+        self.pending = Some((id.to_owned(), self.popup));
+        Task::perform(
+            async move { Message::Copied(task.await.ok().flatten()) },
             cosmic::Action::from,
-        )];
-        if let Some(popup) = self.popup.take() {
-            tasks.push(destroy_popup(popup));
-        }
-        Task::batch(tasks)
+        )
+    }
+    fn reconcile(&mut self) {
+        let rows = self.visible();
+        self.selected = rows
+            .get(position(&rows, self.selected.as_deref()))
+            .map(|e| e.id.clone());
     }
 }
 
@@ -710,10 +728,10 @@ struct DbusToggle {
 
 #[zbus::interface(name = "dev.clipit.Clipit")]
 impl DbusToggle {
-            async fn toggle(&self) {
-                let mut sender = self.sender.clone();
-                let _ = sender.send(Message::TogglePopup).await;
-            }
+    async fn toggle(&self) {
+        let mut sender = self.sender.clone();
+        let _ = sender.send(Message::TogglePopup).await;
+    }
 }
 
 fn dbus_service_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
@@ -743,16 +761,19 @@ fn dbus_service_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
 }
 
 fn expiry_stream() -> impl cosmic::iced::futures::Stream<Item = Message> {
-    cosmic::iced::stream::channel(1, |mut sender: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
-        let mut ticker = tokio::time::interval(EXPIRY_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            ticker.tick().await;
-            if sender.send(Message::ExpiryTick).await.is_err() {
-                break;
+    cosmic::iced::stream::channel(
+        1,
+        |mut sender: cosmic::iced::futures::channel::mpsc::Sender<Message>| async move {
+            let mut ticker = tokio::time::interval(EXPIRY_INTERVAL);
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                ticker.tick().await;
+                if sender.send(Message::ExpiryTick).await.is_err() {
+                    break;
+                }
             }
-        }
-    })
+        },
+    )
 }
 
 impl Default for App {
@@ -768,6 +789,8 @@ impl Default for App {
             expanded: None,
             expanded_html: false,
             selected: None,
+            pending: None,
+            retry: None,
             last_deleted: Vec::new(),
             show_settings: false,
             ignore_input: String::new(),
@@ -852,12 +875,15 @@ impl cosmic::Application for App {
             Subscription::run(dbus_service_stream),
         ];
         if !self.capture_paused {
-            subs.push(clipboard::watch(
-                self.config.poll_ms,
-                self.config.capture_images,
-                self.config.capture_primary,
-                self.capture_epoch,
-            ).map(|(epoch, clip)| Message::ClipboardContent(epoch, clip)));
+            subs.push(
+                clipboard::watch(
+                    self.config.poll_ms,
+                    self.config.capture_images,
+                    self.config.capture_primary,
+                    self.capture_epoch,
+                )
+                .map(|(epoch, clip)| Message::ClipboardContent(epoch, clip)),
+            );
         }
         if self.config.expire_days != 0 {
             subs.push(Subscription::run(expiry_stream));
@@ -871,11 +897,12 @@ impl cosmic::Application for App {
             subs.push(listen_with(|event, _status, _window| match event {
                 IcedEvent::Keyboard(KeyEvent::KeyPressed {
                     key: Key::Named(name),
+                    modifiers,
                     ..
                 }) => match name {
                     Named::ArrowDown => Some(Message::NavDown),
                     Named::ArrowUp => Some(Message::NavUp),
-                    Named::Enter => Some(Message::Activate),
+                    Named::Enter => Some(Message::Activate(modifiers.shift())),
                     Named::Escape => Some(Message::Escape),
                     _ => None,
                 },
@@ -887,6 +914,15 @@ impl cosmic::Application for App {
     }
 
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
+        let reveal = matches!(
+            message,
+            Message::NavUp
+                | Message::NavDown
+                | Message::Search(_)
+                | Message::ClipboardContent(..)
+                | Message::TogglePin(_)
+                | Message::Delete(_)
+        );
         match message {
             Message::TogglePopup => {
                 self.purge_armed = false;
@@ -899,6 +935,9 @@ impl cosmic::Application for App {
                     self.expanded = None;
                     self.expanded_html = false;
                     self.search.clear();
+                    self.retry = None;
+                    self.show_settings = false;
+                    self.reconcile();
                     let mut popup_settings = self.core.applet.get_popup_settings(
                         self.core.main_window_id().unwrap(),
                         new_id,
@@ -922,6 +961,10 @@ impl cosmic::Application for App {
                 if self.popup.as_ref() == Some(&id) {
                     self.popup = None;
                 }
+            }
+            Message::Escape if self.show_settings => self.show_settings = false,
+            Message::Escape if !self.search.is_empty() => {
+                return self.update(Message::Search(String::new()));
             }
             Message::Escape => {
                 self.purge_armed = false;
@@ -962,6 +1005,10 @@ impl cosmic::Application for App {
                     }
                 }
                 Clip::Image { bytes, format } => {
+                    if self.last_set == Some(clipboard::hash_bytes(&bytes)) {
+                        return Task::none();
+                    }
+                    self.last_set = None;
                     if self.history.add_image(&bytes, format.ext()) {
                         self.history.prune(self.config.expire_days);
                         self.history.trim(self.config.history_size);
@@ -969,10 +1016,27 @@ impl cosmic::Application for App {
                     }
                 }
             },
-            Message::Copy(id) => return self.copy_entry(&id),
+            Message::Copy(id) => return self.copy_entry(&id, false),
+            Message::Retry => {
+                if let Some((id, plain)) = self.retry.clone() {
+                    return self.copy_entry(&id, plain);
+                }
+            }
             Message::Copied(hash) => {
-                if let Some(hash) = hash {
+                if let Some((id, popup)) = self.pending.take()
+                    && let Some(hash) = hash
+                {
                     self.last_set = Some(hash);
+                    self.retry = None;
+                    if let Some(entry) = self.history.get(&id).cloned() {
+                        self.history.restore(entry);
+                        self.history.save(&self.last_deleted);
+                    }
+                    if popup == self.popup
+                        && let Some(open) = self.popup.take()
+                    {
+                        return destroy_popup(open);
+                    }
                 }
             }
             Message::Delete(id) => {
@@ -1042,31 +1106,28 @@ impl cosmic::Application for App {
             Message::Search(search) => {
                 self.search = search;
                 self.selected = None;
+                self.expanded = None;
+                self.retry = None;
             }
-            Message::NavUp | Message::NavDown => {
-                let len = self.visible().len();
-                if len == 0 {
-                    return Task::none();
-                }
-                let delta = if matches!(message, Message::NavDown) {
-                    1
+            Message::NavUp | Message::NavDown if !self.show_settings => {
+                let rows = self.visible();
+                let i = position(&rows, self.selected.as_deref());
+                let next = if matches!(message, Message::NavDown) {
+                    i + 1
                 } else {
-                    -1
+                    i.saturating_sub(1)
                 };
-                let current = self.selected.unwrap_or(0);
-                self.selected = Some(
-                    (current as i32 + delta).clamp(0, len as i32 - 1) as usize,
-                );
-            }
-            Message::Activate => {
-                if let Some(idx) = self.selected {
-                    let visible = self.visible();
-                    if let Some(entry) = visible.get(idx) {
-                        let id = entry.id.clone();
-                        return self.copy_entry(&id);
-                    }
+                if let Some(e) = rows.get(next) {
+                    self.selected = Some(e.id.clone());
+                    self.expanded = None;
                 }
             }
+            Message::Activate(plain) if !self.show_settings => {
+                if let Some(id) = self.selected.clone() {
+                    return self.copy_entry(&id, plain);
+                }
+            }
+            Message::Activate(_) | Message::NavUp | Message::NavDown => {}
             Message::ShowSettings(show) => {
                 self.purge_armed = false;
                 self.show_settings = show;
@@ -1117,6 +1178,20 @@ impl cosmic::Application for App {
                 self.export_msg = Some(export_history(&self.history));
             }
         }
+        if self.popup.is_some() && !self.show_settings {
+            self.reconcile();
+            if reveal && self.expanded.is_none() {
+                use cosmic::iced::widget::operation::{AbsoluteOffset, scroll_to};
+                let i = position(&self.visible(), self.selected.as_deref());
+                return scroll_to(
+                    TextInputId::new("results"),
+                    AbsoluteOffset {
+                        x: 0.,
+                        y: i.saturating_sub(2) as f32 * 72.,
+                    },
+                );
+            }
+        }
         Task::none()
     }
 
@@ -1132,11 +1207,7 @@ fn export_history(history: &History) -> String {
         None => {
             let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
             let docs = home.join("Documents");
-            if docs.is_dir() {
-                docs
-            } else {
-                home
-            }
+            if docs.is_dir() { docs } else { home }
         }
     };
     let ts = std::time::SystemTime::now()
@@ -1162,5 +1233,34 @@ fn export_history(history: &History) -> String {
             Err(why) => fl!("export-failed", error = why.to_string()),
         },
         Err(why) => fl!("export-failed", error = why.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cosmic::Application;
+    #[test]
+    fn search_and_failure_preserve_identity() {
+        let mut a = App::default();
+        a.popup = Some(Id::unique());
+        for t in ["dummy a", "dummy b"] {
+            a.history.add_text(t.into(), None, &[]);
+        }
+        let _ = a.update(Message::Search("dummy".into()));
+        let first = a.selected.clone().unwrap();
+        assert_eq!(a.history.get(&first).unwrap().text, "dummy b");
+        let _ = a.update(Message::NavDown);
+        let second = a.selected.clone().unwrap();
+        assert_ne!(first, second);
+        a.history.add_text("dummy c".into(), None, &[]);
+        a.reconcile();
+        assert_eq!(a.selected.as_ref(), Some(&second));
+        a.pending = Some((second.clone(), a.popup));
+        a.retry = Some((second.clone(), false));
+        let _ = a.update(Message::Copied(None));
+        assert!(a.popup.is_some() && a.retry.is_some());
+        assert_eq!(a.visible()[0].text, "dummy c");
+        assert_eq!(a.selected, Some(second));
     }
 }
