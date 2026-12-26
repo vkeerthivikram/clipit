@@ -139,7 +139,7 @@ fn copy_to(
             }
         }
         Clip::Image { bytes, format } => {
-            sources.push(source(bytes, MimeType::Specific(format.mime().into())))
+            sources.push(source(bytes, MimeType::Specific(format.mime().into())));
         }
     }
     options.copy_multi(sources)
@@ -165,7 +165,7 @@ pub fn watch(
                 move |mut output: futures::channel::mpsc::Sender<(u64, Clip)>| async move {
                     let (tx, mut rx) = tokio::sync::mpsc::channel(4);
                     tokio::task::spawn_blocking(move || {
-                        crate::selection::events(capture_primary, capture_images, tx)
+                        crate::selection::events(capture_primary, capture_images, &tx)
                     });
                     while let Some(payload) = rx.recv().await {
                         let clip = match payload {
@@ -329,7 +329,7 @@ mod integration {
         let pause = |n| std::thread::sleep(Duration::from_millis(n));
         let start = || {
             let (tx, rx) = tokio::sync::mpsc::channel(32);
-            std::thread::spawn(move || crate::selection::events(true, true, tx));
+            std::thread::spawn(move || crate::selection::events(true, true, &tx));
             pause(150);
             rx
         };
@@ -377,6 +377,6 @@ mod integration {
             seen.len(),
             t.elapsed()
         );
-        assert!(!seen.is_empty());
+        assert_ne!(seen, [] as [std::string::String; 0]);
     }
 }

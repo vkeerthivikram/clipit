@@ -9,7 +9,7 @@ Licensed under [MIT](LICENSE).
 ## Requirements
 
 - COSMIC desktop on Wayland
-- [Rust](https://rustup.rs/) 1.85 or newer (this crate uses edition 2024)
+- [Rust](https://rustup.rs/) stable with edition 2024 and File::try_lock support (tested with 1.101.0)
 - `git` (libcosmic and cosmic-settings-config are pulled from GitHub)
 - A C toolchain and the system libraries below
 
@@ -116,7 +116,7 @@ COSMIC restarts the panel on its own.
 
 ## Keyboard shortcut
 
-On first launch the applet writes **Super+V → `clipit --toggle`** into COSMIC's custom shortcuts (`com.system76.CosmicSettings.Shortcuts`). Change or delete it in Settings → Keyboard like any other custom binding.
+On launch, if the binding is free and Clipit has no custom shortcut, the applet writes **Super+V → `clipit --toggle`** into COSMIC's custom shortcuts (`com.system76.CosmicSettings.Shortcuts`). Change or delete it in Settings → Keyboard like any other custom binding.
 
 `clipit --toggle` talks to the running applet over D-Bus (`dev.clipit.Clipit`, method `Toggle`). Bind that command from any launcher if Super+V is already taken.
 
@@ -133,6 +133,21 @@ Click the paste icon in the panel, or Super+V.
 - Gear opens settings
 
 Copy, then paste in the other app with Ctrl+V. Clipit does not inject keystrokes into the focused window.
+
+## Keyboard and tools
+
+Typing highlights the first result. ↑ and ↓ move through pages of results. Enter copies, Shift+Enter omits HTML, Ctrl+P toggles a pin and Ctrl+Z restores a deletion. Escape backs out of editing or settings, clears a query and finally closes. The warning with a circular arrow retries a failed copy. Selection follows the item as new clips arrive.
+
+Search uses case-insensitive substrings and ordered character matching. Combine words with `today` (local date), `is:pinned`, `is:snippet` or `type:` followed by `text`, `url`, `email`, `code`, `json`, `color`, `command`, `path` or `image`. Types are local heuristics. The circle button covers previews until toggled again. Opening a draft reveals its contents.
+
+- Ctrl+E or ✎ opens an editable plain-text copy of a row. Transformation buttons operate on the draft. Check the preview before copying. Escape discards it. Only pressing the browser button asks xdg-open to open an HTTP(S) link. Clipboard commands and QR results are never executed.
+- Ctrl+N or + creates a named snippet. Give it a unique name and optional tags. Save updates the selected snippet or creates a separate pinned item from ordinary text. Snippets survive ordinary clears and limits. Deleting one or purging all history removes it.
+- Ctrl+M or ☑ marks the highlighted item in order. Use ↵ or comma to preview a merge of text items. ▶1 puts only the next item on the clipboard. Paste manually, reopen and repeat. Re-mark to deselect.
+- Expand a stored image. HEX shows dimensions, file bytes and up to five sample colors. OCR and QR require local Tesseract with English data and ZBar (zbarimg) respectively. They run only when pressed. Outputs open in the editor. PNG, JPEG and ½ PNG **save** a conversion under the private Clipit saved directory. Animated images use one frame and JPEG loses transparency. A warning indicates unavailable tools or invalid input.
+- In Data, the temporary button switches to a separate 15-minute memory-only history and discards Undo and queue state. It blocks export and snippet saving and limits active temporary images to 32 MB. Press ■ to end early. Clipit discards temporary entries on exit or expiry. Memory can be swapped or captured by crash dumps. The OS clipboard, primary selection and other apps may retain copies.
+- Data shows payload bytes. Image day and count buttons cycle extra unpinned limits (0 disables the extra limit). Lower limits take effect immediately. Clear 15m removes recent unpinned items. Large cleanup removes unpinned images above 1 MB and text plus HTML above 80 kB. Both clear Undo. Ordinary cleanup and purge leave exports and explicitly saved conversions alone.
+
+See [verification and disposable smoke checks](ROADMAP.md) and [binary packages, upgrades and removal](packaging/README.md).
 
 ## Features
 
@@ -160,16 +175,16 @@ Capture:
 Popup and data:
 
 - Search, pin, delete, undo, expand
-- History size 50 / 100 / 250 / 500 / 1000
-- Poll interval 300 / 800 / 1500 / 3000 ms
+- History size 50 / 100 / 250 / 500 / 1000 / 10000
+- Fallback poll interval 300 / 800 / 1500 / 3000 ms
 - Image capture on/off, primary-selection capture on/off
 - Export a timestamped folder under `~/Documents`
 
-Settings live in cosmic-config under `dev.clipit.Clipit` (version 3).
+Settings live in cosmic-config under `dev.clipit.Clipit` (version 4, with v3 fallback).
 
 ## Data and privacy
 
-Clipit skips offers marked sensitive with the desktop password-manager hint before reading any payload. Not all applications mark secrets. In Settings → Privacy, turn on **Pause capture** before copying unmarked secrets. The pause lasts until you turn it off or restart the applet.
+Clipit skips offers marked sensitive with the desktop password-manager hint before reading any payload. Not all applications mark secrets. In Settings → Privacy, turn on **Pause capture** before copying unmarked secrets. Choose 5, 15, 30 or 60 minutes or use the toggle until you resume or restart the applet. Timers are checked once a minute.
 
 Stored under `$XDG_DATA_HOME/clipit` (usually `~/.local/share/clipit`):
 
@@ -186,9 +201,9 @@ Export writes the same data to `~/Documents/clipit-export-<unix-time>/` with the
 
 ## How it works
 
-One libcosmic applet process. A tokio task polls the Wayland clipboard through Wayland data control and pushes new text, HTML, or image bytes into history. Reads stop one byte past the size cap, so a huge clipboard offer cannot fill RAM. HTML is fetched only for brand-new content, so steady-state polling stays a single read per tick.
+A persistent data-control connection observes regular selection offers and optionally primary text on one seat. It discards initial offers after startup or resume. It requests plain text and HTML from the same offer under a shared 500 ms transfer deadline. If the event stream ends, polling re-establishes a baseline. Both paths require compositor support. Rapid changes and connection failures can lose samples.
 
-Clipit's own copies are hashed and ignored so they do not bounce back into the list. The value on the clipboard when the poller starts is a baseline and is not recorded. Changing poll rate or image capture restarts the poller.
+A copy includes a private ownership MIME marker. Clipit looks for that marker in an independent regular selection offer before promoting the entry or closing the popup. Primary mirroring is best effort. This verifies observed selection ownership, not whether another application will accept a paste. The watcher skips Clipit offers and retains a sticky hash guard.
 
 Text entries are keyed by the plain-text hash; the HTML variant hangs off the same entry. Image entries key on the byte hash, which is also the payload filename. The stored format comes from a magic-byte sniff, not from the sending app's claim. History is newest-first, pins sorted to the top. Saves go through a temp file then rename, so a crash mid-write does not wipe the list.
 

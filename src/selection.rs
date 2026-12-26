@@ -197,7 +197,7 @@ pub fn owns(marker: &str) -> bool {
         .is_some_and(|types| types.iter().any(|t| t == marker))
 }
 
-pub fn events(primary: bool, images: bool, tx: tokio::sync::mpsc::Sender<Payload>) -> Option<()> {
+pub fn events(primary: bool, images: bool, tx: &tokio::sync::mpsc::Sender<Payload>) -> Option<()> {
     let (mut queue, mut state) = connect(primary)?;
     // Never transfer the initial selection (including on resume).
     let mut baseline = true;

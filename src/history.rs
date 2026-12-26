@@ -14,8 +14,7 @@ pub const MAX_IMAGE_BYTES: usize = 4_000_000;
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |d| d.as_secs())
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -251,7 +250,7 @@ impl History {
         self.insert(Entry {
             name: String::new(),
             tags: String::new(),
-            index: Default::default(),
+            index: std::sync::OnceLock::default(),
             id,
             text,
             html,
@@ -285,7 +284,7 @@ impl History {
             id,
             name: String::new(),
             tags: String::new(),
-            index: Default::default(),
+            index: std::sync::OnceLock::default(),
             text: String::new(),
             html: None,
             image: None,
@@ -319,7 +318,7 @@ impl History {
         self.insert(Entry {
             name: String::new(),
             tags: String::new(),
-            index: Default::default(),
+            index: std::sync::OnceLock::default(),
             id,
             text: String::new(),
             html: None,
@@ -366,7 +365,7 @@ impl History {
             pinned: true,
             name: name.into(),
             tags: tags.into(),
-            index: Default::default(),
+            index: std::sync::OnceLock::default(),
             ts: now_secs(),
             html: None,
             image: None,
@@ -531,6 +530,9 @@ impl History {
         entries
     }
 
+    pub fn writable(&self) -> bool {
+        self.storage.is_some()
+    }
     pub fn total(&self) -> usize {
         self.entries.len()
     }
@@ -628,10 +630,10 @@ pub fn hash_hex(bytes: &[u8]) -> String {
 
 /// FNV-1a 64-bit: dependency-free, stable across runs.
 fn crc64(bytes: &[u8]) -> u64 {
-    let mut hash: u64 = 0xcbf29ce484222325;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for b in bytes {
         hash ^= u64::from(*b);
-        hash = hash.wrapping_mul(0x100000001b3);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
 }
@@ -978,6 +980,24 @@ mod tests {
         drop(h);
         let h = History::load(&d.0);
         assert_eq!(h.display()[0].tags, "dummy");
+    }
+    #[test]
+    fn extra_image_limits_protect_text_pins_and_expire_undo() {
+        let dir = TestDir::new();
+        let mut h = History::load(&dir.0);
+        h.add_text("dummy".into(), None, &[]);
+        for data in [b"a", b"b", b"c"] {
+            assert!(h.add_image(data, "png"));
+        }
+        h.toggle_pin(&hash_hex(b"a"));
+        assert!(h.image_limits(0, 1));
+        assert_eq!(h.total(), 3);
+        let mut undo = vec![h.delete(&hash_hex(b"c")).unwrap()];
+        undo[0].ts = 1;
+        assert!(History::prune_image_undo(&mut undo, 1));
+        assert!(undo.is_empty());
+        assert!(h.save(&undo));
+        assert_eq!(h.usage(), (5, 1));
     }
     #[test]
     fn corrupt_snapshot_is_never_replaced() {

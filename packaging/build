@@ -29,7 +29,7 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Maintainer: Clipit contributors <noreply@users.noreply.github.com>
-Depends: libc6 (>= 2.38), libgcc-s1, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6
+Depends: libc6 (>= 2.39), libgcc-s1, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6
 Suggests: tesseract-ocr, zbar-tools, xdg-utils
 Description: Local clipboard manager for the COSMIC panel
 CONTROL
@@ -47,7 +47,7 @@ packager = Clipit contributors
 size = $(du -sb usr|cut -f1)
 arch = x86_64
 license = MIT
-depend = glibc
+depend = glibc>=2.39
 depend = libxkbcommon
 depend = wayland
 depend = fontconfig

@@ -325,9 +325,12 @@ impl App {
                 self.retry
                     .as_ref()
                     .filter(|_| self.pending.is_none())
-                    .map(|_| tool("⚠ ↻", fl!("retry"), Message::Retry)),
+                    .map(|_| tool(format!("⚠ {}", fl!("retry")), fl!("retry"), Message::Retry)),
             )
-            .push(widget::text::caption(stats))
+            .push_maybe(
+                (self.retry.is_none() || self.pending.is_some())
+                    .then(|| widget::text::caption(stats)),
+            )
             .push(widget::space::horizontal().width(Length::Fill))
             .align_y(Alignment::Center)
             .spacing(4);
@@ -511,7 +514,7 @@ impl App {
                                 } else {
                                     badge
                                 })
-                                .class(color.map(theme::Text::from).unwrap_or_default()),
+                                .class(color.map_or_default(theme::Text::from)),
                             )
                             .push(content),
                     )
@@ -1152,12 +1155,13 @@ impl cosmic::Application for App {
         _flags: Self::Flags,
     ) -> (Self, Task<cosmic::Action<Self::Message>>) {
         // cosmic-config resolves absent keys from v3 before using defaults.
-        let config = cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
-            .map(|context| match Config::get_entry(&context) {
-                Ok(config) => config,
-                Err((_errors, config)) => config,
-            })
-            .unwrap_or_default();
+        let config =
+            cosmic_config::Config::new(Self::APP_ID, Config::VERSION).map_or_default(|context| {
+                match Config::get_entry(&context) {
+                    Ok(config) => config,
+                    Err((_errors, config)) => config,
+                }
+            });
 
         let mut history = History::load(&crate::history::data_dir());
         let retention_dirty = (history.apply_limits(config.expire_days, config.history_size)
@@ -1401,12 +1405,16 @@ impl cosmic::Application for App {
                     });
                 }
             }
-            Message::SaveSnippet if self.parked.is_some() => {}
+            Message::SaveSnippet | Message::Export if self.parked.is_some() => {}
             Message::SaveSnippet => {
                 if let Some(d) = &mut self.draft {
-                    if self
-                        .history
-                        .snippet(d.old.as_deref(), &d.name, &d.tags, d.content.text())
+                    if self.history.writable()
+                        && self.history.snippet(
+                            d.old.as_deref(),
+                            &d.name,
+                            &d.tags,
+                            d.content.text(),
+                        )
                         && self.history.save(&self.last_deleted)
                     {
                         self.draft = None;
@@ -1552,7 +1560,7 @@ impl cosmic::Application for App {
                 } else {
                     self.parked = Some((
                         std::mem::take(&mut self.history),
-                        std::time::Instant::now() + std::time::Duration::from_secs(900),
+                        std::time::Instant::now() + std::time::Duration::from_mins(15),
                     ));
                 }
             }
@@ -1717,7 +1725,7 @@ impl cosmic::Application for App {
                     if self.last_deleted.len() > 20 {
                         self.last_deleted.remove(0);
                     }
-                    self.history.save(&self.last_deleted);
+                    self.retention_dirty = !self.history.save(&self.last_deleted);
                 }
                 if self.expanded.as_deref() == Some(&id) {
                     self.expanded = None;
@@ -1735,7 +1743,7 @@ impl cosmic::Application for App {
             }
             Message::TogglePin(id) => {
                 self.history.toggle_pin(&id);
-                self.history.save(&self.last_deleted);
+                self.retention_dirty = !self.history.save(&self.last_deleted);
             }
             Message::ToggleExpand(id) => {
                 self.selected = Some(id.clone());
@@ -1815,7 +1823,7 @@ impl cosmic::Application for App {
                     self.config.history_size = next;
                     self.write_config();
                     self.history.trim(next);
-                    self.history.save(&self.last_deleted);
+                    self.retention_dirty = !self.history.save(&self.last_deleted);
                 }
             }
             Message::PollRate(direction) => {
@@ -1850,12 +1858,17 @@ impl cosmic::Application for App {
                 self.config.ignore_patterns.retain(|p| p != &pattern);
                 self.write_config();
             }
-            Message::Export if self.parked.is_some() => {}
             Message::Export => {
                 self.export_msg = Some(export_history(&self.history));
             }
         }
-        self.marked.retain(|id| self.history.get(id).is_some());
+        if refresh {
+            let live = |id: &String| self.history.get(id).is_some();
+            self.marked.retain(live);
+            if self.retry.as_ref().is_some_and(|(id, _)| !live(id)) {
+                self.retry = None;
+            }
+        }
         if self.popup.is_some() && !self.show_settings {
             if refresh {
                 self.reconcile();
@@ -1882,18 +1895,16 @@ impl cosmic::Application for App {
 
 /// Writes a timestamped export folder with history.json and all image files.
 fn export_history(history: &History) -> String {
-    let base = match std::env::var_os("XDG_DOCUMENTS_DIR") {
-        Some(dir) => std::path::PathBuf::from(dir),
-        None => {
-            let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-            let docs = home.join("Documents");
-            if docs.is_dir() { docs } else { home }
-        }
+    let base = if let Some(dir) = std::env::var_os("XDG_DOCUMENTS_DIR") {
+        std::path::PathBuf::from(dir)
+    } else {
+        let home = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+        let docs = home.join("Documents");
+        if docs.is_dir() { docs } else { home }
     };
     let ts = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_secs());
     let dir = base.join(format!("clipit-export-{ts}"));
     if let Err(why) = ensure_private_dir(&dir.join("images")) {
         return fl!("export-failed", error = why.to_string());
@@ -1909,7 +1920,7 @@ fn export_history(history: &History) -> String {
     }
     match serde_json::to_string_pretty(&entries) {
         Ok(json) => match write_private(&dir.join("history.json"), json.as_bytes()) {
-            Ok(_) => fl!("exported-to", path = dir.display().to_string()),
+            Ok(()) => fl!("exported-to", path = dir.display().to_string()),
             Err(why) => fl!("export-failed", error = why.to_string()),
         },
         Err(why) => fl!("export-failed", error = why.to_string()),
