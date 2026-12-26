@@ -32,3 +32,9 @@ confirm-purge-history = Sabitlenen öğeler ve geri alma geçmişi de silinsin m
 cancel-purge-history = İptal
 purged-history = Geçmiş silindi
 purge-history-failed = Geçmişin tamamı silinemedi: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

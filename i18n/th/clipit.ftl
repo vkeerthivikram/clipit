@@ -32,3 +32,9 @@ confirm-purge-history = ลบรายการที่ปักหมุด�
 cancel-purge-history = ยกเลิก
 purged-history = ล้างประวัติแล้ว
 purge-history-failed = ไม่สามารถล้างประวัติทั้งหมดได้: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

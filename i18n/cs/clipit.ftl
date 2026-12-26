@@ -36,3 +36,9 @@ confirm-purge-history = Smazat i připnuté a nedávno odstraněné položky?
 cancel-purge-history = Zrušit
 purged-history = Historie smazána
 purge-history-failed = Historii se nepodařilo zcela smazat: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

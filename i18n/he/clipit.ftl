@@ -37,3 +37,9 @@ confirm-purge-history = למחוק גם פריטים מוצמדים ואת הי�
 cancel-purge-history = ביטול
 purged-history = ההיסטוריה נמחקה
 purge-history-failed = לא ניתן למחוק את כל ההיסטוריה: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

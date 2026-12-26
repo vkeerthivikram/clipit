@@ -38,3 +38,9 @@ confirm-purge-history = Ook vastgezette items en de geschiedenis voor ongedaan m
 cancel-purge-history = Annuleren
 purged-history = Geschiedenis gewist
 purge-history-failed = Kon niet alle geschiedenis wissen: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

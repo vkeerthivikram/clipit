@@ -32,3 +32,9 @@ confirm-purge-history = पिन किए गए और हाल में �
 cancel-purge-history = रद्द करें
 purged-history = इतिहास मिटा दिया गया
 purge-history-failed = पूरा इतिहास नहीं मिटाया जा सका: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

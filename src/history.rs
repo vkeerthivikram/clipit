@@ -297,6 +297,39 @@ impl History {
         self.entries.insert(0, entry);
     }
 
+    pub fn snippet(&mut self, old: Option<&str>, name: &str, tags: &str, text: String) -> bool {
+        let name = name.trim();
+        if name.is_empty()
+            || text.is_empty()
+            || text.len() > MAX_ENTRY_BYTES
+            || name.len() > 128
+            || tags.len() > 512
+        {
+            return false;
+        }
+        let id = format!("snippet-{}", hash_hex(name.as_bytes()));
+        if self.get(&id).is_some() && Some(id.as_str()) != old {
+            return false;
+        }
+        if let Some(key) = old
+            && self.get(key).is_some_and(|e| !e.name.is_empty())
+        {
+            self.delete(key);
+        }
+        self.insert(Entry {
+            id,
+            text,
+            kind: Kind::Text,
+            pinned: true,
+            name: name.into(),
+            tags: tags.into(),
+            index: Default::default(),
+            ts: now_secs(),
+            html: None,
+            image: None,
+        });
+        true
+    }
     pub fn delete(&mut self, id: &str) -> Option<Entry> {
         let pos = self.entries.iter().position(|e| e.id == id)?;
         Some(self.entries.remove(pos))
@@ -309,7 +342,7 @@ impl History {
 
     pub fn toggle_pin(&mut self, id: &str) {
         for e in &mut self.entries {
-            if e.id == id {
+            if e.id == id && e.name.is_empty() {
                 e.pinned = !e.pinned;
             }
         }

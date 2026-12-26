@@ -32,3 +32,9 @@ confirm-purge-history = 固定した項目と元に戻すための履歴も消�
 cancel-purge-history = キャンセル
 purged-history = 履歴を消去しました
 purge-history-failed = 履歴を完全に消去できませんでした: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

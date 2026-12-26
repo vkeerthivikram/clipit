@@ -32,3 +32,9 @@ confirm-purge-history = 同時刪除已釘選的項目和復原記錄？
 cancel-purge-history = 取消
 purged-history = 已清除歷史
 purge-history-failed = 無法清除所有歷史: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

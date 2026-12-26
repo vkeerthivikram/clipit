@@ -41,3 +41,9 @@ confirm-purge-history = Also delete pinned items and undo history?
 cancel-purge-history = Cancel
 purged-history = History purged
 purge-history-failed = Could not fully purge history: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

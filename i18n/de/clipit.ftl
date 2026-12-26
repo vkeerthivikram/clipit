@@ -41,3 +41,9 @@ confirm-purge-history = Auch angeheftete Einträge und den Rückgängig-Verlauf 
 cancel-purge-history = Abbrechen
 purged-history = Verlauf gelöscht
 purge-history-failed = Verlauf konnte nicht vollständig gelöscht werden: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

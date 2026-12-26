@@ -32,3 +32,9 @@ confirm-purge-history = Hapus juga item yang disematkan dan riwayat pengurungan?
 cancel-purge-history = Batal
 purged-history = Riwayat dihapus
 purge-history-failed = Tidak dapat menghapus seluruh riwayat: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

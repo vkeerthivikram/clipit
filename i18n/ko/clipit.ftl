@@ -32,3 +32,9 @@ confirm-purge-history = 고정 항목과 실행 취소 기록도 삭제할까요
 cancel-purge-history = 취소
 purged-history = 기록을 지웠습니다
 purge-history-failed = 기록을 모두 지우지 못했습니다: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

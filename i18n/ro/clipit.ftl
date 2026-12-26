@@ -36,3 +36,9 @@ confirm-purge-history = Ștergi și elementele fixate și istoricul de anulare?
 cancel-purge-history = Anulează
 purged-history = Istoric șters
 purge-history-failed = Nu s-a putut șterge tot istoricul: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

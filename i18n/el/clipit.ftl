@@ -41,3 +41,9 @@ confirm-purge-history = Να διαγραφούν και τα καρφιτσωμ
 cancel-purge-history = Ακύρωση
 purged-history = Το ιστορικό διαγράφηκε
 purge-history-failed = Δεν ήταν δυνατή η πλήρης διαγραφή του ιστορικού: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

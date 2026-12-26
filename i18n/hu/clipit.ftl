@@ -32,3 +32,9 @@ confirm-purge-history = A kitűzött elemek és a visszavonási előzmények is 
 cancel-purge-history = Mégse
 purged-history = Előzmények törölve
 purge-history-failed = Nem sikerült a teljes előzményt törölni: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

@@ -41,3 +41,9 @@ confirm-purge-history = ¿Borrar también los elementos fijados y el historial d
 cancel-purge-history = Cancelar
 purged-history = Historial borrado
 purge-history-failed = No se pudo borrar todo el historial: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

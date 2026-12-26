@@ -36,3 +36,9 @@ confirm-purge-history = Удалить также закреплённые за�
 cancel-purge-history = Отмена
 purged-history = История очищена
 purge-history-failed = Не удалось очистить всю историю: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

@@ -35,3 +35,9 @@ confirm-purge-history = Ta även bort fästa objekt och ångrahistoriken?
 cancel-purge-history = Avbryt
 purged-history = Historiken rensades
 purge-history-failed = Kunde inte rensa hela historiken: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

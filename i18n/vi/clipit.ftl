@@ -32,3 +32,9 @@ confirm-purge-history = Xóa cả mục đã ghim và lịch sử hoàn tác?
 cancel-purge-history = Hủy
 purged-history = Đã xóa lịch sử
 purge-history-failed = Không thể xóa toàn bộ lịch sử: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

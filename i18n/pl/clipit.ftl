@@ -35,3 +35,9 @@ confirm-purge-history = Usunąć też przypięte elementy i historię cofania?
 cancel-purge-history = Anuluj
 purged-history = Historia wyczyszczona
 purge-history-failed = Nie udało się wyczyścić całej historii: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

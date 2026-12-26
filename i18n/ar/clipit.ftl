@@ -39,3 +39,9 @@ confirm-purge-history = حذف العناصر المثبتة وسجل الترا
 cancel-purge-history = إلغاء
 purged-history = تم حذف السجل
 purge-history-failed = تعذر حذف السجل بالكامل: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

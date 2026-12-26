@@ -41,3 +41,9 @@ confirm-purge-history = Effacer aussi les éléments épinglés et l’historiqu
 cancel-purge-history = Annuler
 purged-history = Historique effacé
 purge-history-failed = Impossible d’effacer tout l’historique: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

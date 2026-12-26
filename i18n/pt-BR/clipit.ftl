@@ -41,3 +41,9 @@ confirm-purge-history = Apagar também os itens fixados e o histórico de desfaz
 cancel-purge-history = Cancelar
 purged-history = Histórico apagado
 purge-history-failed = Não foi possível apagar todo o histórico: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

@@ -54,6 +54,18 @@ impl Default for Config {
 #[derive(Debug, Clone)]
 pub enum Message {
     TogglePopup,
+    Edit,
+    Input(widget::text_editor::Action),
+    Name(String),
+    Tags(String),
+    SaveSnippet,
+    Transform(&'static str),
+    CopyDraft,
+    Mark,
+    Merge(&'static str),
+    Next,
+    OpenLink,
+    NewSnippet,
     PopupClosed(Id),
     Escape,
     Config(Config),
@@ -91,7 +103,26 @@ pub enum Message {
     Export,
 }
 
+#[derive(Default)]
+struct Draft {
+    content: widget::text_editor::Content<cosmic::Renderer>,
+    name: String,
+    tags: String,
+    old: Option<String>,
+    error: bool,
+}
+impl Draft {
+    fn new(text: &str) -> Self {
+        Self {
+            content: widget::text_editor::Content::with_text(text),
+            ..Self::default()
+        }
+    }
+}
 pub struct App {
+    draft: Option<Draft>,
+    marked: Vec<String>,
+    advancing: bool,
     core: cosmic::Core,
     popup: Option<Id>,
     config: Config,
@@ -166,6 +197,44 @@ impl App {
         }
     }
 
+    fn editor<'a>(&'a self, d: &'a Draft) -> Element<'a, Message> {
+        let t = d.content.text();
+        let mut actions = widget::column::with_capacity(10);
+        for group in crate::actions::ACTIONS.chunks(3) {
+            actions = actions.push(group.iter().fold(widget::row::with_capacity(3), |r, &a| {
+                r.push(widget::button::text(a).on_press(Message::Transform(a)))
+            }));
+        }
+        let content = widget::column::with_capacity(8)
+            .push(
+                widget::row::with_capacity(3)
+                    .push(widget::button::text("←").on_press(Message::Escape))
+                    .push(widget::button::text(fl!("copy")).on_press(Message::CopyDraft))
+                    .push_maybe(crate::actions::link(&t).map(|_| {
+                        widget::button::text(fl!("open-link")).on_press(Message::OpenLink)
+                    })),
+            )
+            .push(
+                widget::TextEditor::new(&d.content)
+                    .on_action(Message::Input)
+                    .height(Length::Fixed(142.)),
+            )
+            .push(widget::text::caption(format!(
+                "{} {} · {} {}",
+                if d.error { "⚠" } else { "" },
+                t.split_whitespace().count(),
+                t.chars().count(),
+                fl!("counts")
+            )))
+            .push(widget::scrollable(actions).height(Length::Fixed(140.)))
+            .push(widget::text_input(fl!("snippet"), &d.name).on_input(Message::Name))
+            .push(widget::text_input(fl!("tags"), &d.tags).on_input(Message::Tags))
+            .push(widget::button::text(fl!("save-snippet")).on_press(Message::SaveSnippet))
+            .spacing(5)
+            .padding(8)
+            .width(Length::Fixed(400.));
+        self.core.applet.popup_container(content).into()
+    }
     fn search_view(&self) -> Element<'_, Message> {
         let visible = self.visible();
 
@@ -278,6 +347,30 @@ impl App {
                     .height(Length::Fixed(340.0)),
             )
             .push(widget::divider::horizontal::default())
+            .push(
+                widget::row::with_capacity(7)
+                    .push(widget::button::text("✎").on_press(Message::Edit))
+                    .push(widget::button::text("+").on_press(Message::NewSnippet))
+                    .push(
+                        widget::button::text("★Aa").on_press(Message::Search("is:snippet ".into())),
+                    )
+                    .push(
+                        widget::button::text(format!("☑ {}", self.marked.len()))
+                            .on_press(Message::Mark),
+                    )
+                    .push_maybe(
+                        (!self.marked.is_empty())
+                            .then(|| widget::button::text("▶1").on_press(Message::Next)),
+                    )
+                    .push_maybe(
+                        (!self.marked.is_empty())
+                            .then(|| widget::button::text("↵").on_press(Message::Merge("\n"))),
+                    )
+                    .push_maybe(
+                        (!self.marked.is_empty())
+                            .then(|| widget::button::text(",").on_press(Message::Merge(", "))),
+                    ),
+            )
             .push(footer)
             .spacing(8)
             .padding(8)
@@ -816,6 +909,9 @@ impl Default for App {
     fn default() -> Self {
         Self {
             core: cosmic::Core::default(),
+            draft: None,
+            marked: Vec::new(),
+            advancing: false,
             popup: None,
             config: Config::default(),
             history: History::default(),
@@ -902,7 +998,9 @@ impl cosmic::Application for App {
     }
 
     fn view_window(&self, _id: Id) -> Element<'_, Self::Message> {
-        if self.show_settings {
+        if let Some(d) = &self.draft {
+            self.editor(d)
+        } else if self.show_settings {
             self.settings_view()
         } else {
             self.search_view()
@@ -935,7 +1033,7 @@ impl cosmic::Application for App {
         // keyboard::listen(), listen_with() also sees keys the focused
         // search field consumed (arrow keys). Key events only reach this
         // process while one of its windows has focus, which is the popup.
-        if self.popup.is_some() && self.show_settings {
+        if self.popup.is_some() && (self.show_settings || self.draft.is_some()) {
             subs.push(listen_with(|event, _, _| match event {
                 IcedEvent::Keyboard(KeyEvent::KeyPressed {
                     key: Key::Named(Named::Escape),
@@ -951,6 +1049,9 @@ impl cosmic::Application for App {
                     ..
                 }) if modifiers.control() => match c.as_str() {
                     "z" => Some(Message::UndoDelete),
+                    "e" => Some(Message::Edit),
+                    "n" => Some(Message::NewSnippet),
+                    "m" => Some(Message::Mark),
                     "p" => Some(Message::PinSelected),
                     _ => None,
                 },
@@ -983,7 +1084,146 @@ impl cosmic::Application for App {
                 | Message::Delete(_)
         );
         match message {
+            Message::Mark => {
+                if let Some(id) = self.selected.clone() {
+                    if let Some(i) = self.marked.iter().position(|x| x == &id) {
+                        self.marked.remove(i);
+                    } else {
+                        self.marked.push(id);
+                    }
+                }
+            }
+            Message::Merge(sep) => {
+                let entries = self
+                    .marked
+                    .iter()
+                    .filter_map(|id| self.history.get(id))
+                    .collect::<Vec<_>>();
+                if entries.len() == self.marked.len()
+                    && entries.iter().all(|e| e.kind == Kind::Text)
+                    && entries
+                        .iter()
+                        .map(|e| e.text.len() + sep.len())
+                        .sum::<usize>()
+                        <= crate::history::MAX_ENTRY_BYTES
+                {
+                    self.draft = Some(Draft::new(
+                        &entries
+                            .iter()
+                            .map(|e| e.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(sep),
+                    ));
+                }
+            }
+            Message::Next => {
+                if self.pending.is_none()
+                    && let Some(id) = self.marked.first().cloned()
+                {
+                    self.advancing = true;
+                    return self.copy_entry(&id, false);
+                }
+            }
+            Message::NewSnippet => self.draft = Some(Draft::new("")),
+            Message::Edit => {
+                if let Some(e) = self.selected.as_ref().and_then(|id| self.history.get(id))
+                    && e.kind == Kind::Text
+                {
+                    let mut d = Draft::new(&e.text);
+                    d.name.clone_from(&e.name);
+                    d.tags.clone_from(&e.tags);
+                    d.old = Some(e.id.clone());
+                    self.draft = Some(d);
+                }
+            }
+            Message::Escape if self.draft.is_some() => {
+                self.draft = None;
+            }
+            Message::Input(a) => {
+                if let Some(d) = &mut self.draft {
+                    d.content.perform(a);
+                    d.error = false;
+                }
+            }
+            Message::Name(name) => {
+                if let Some(d) = &mut self.draft {
+                    d.name = name;
+                }
+            }
+            Message::Tags(tags) => {
+                if let Some(d) = &mut self.draft {
+                    d.tags = tags;
+                }
+            }
+            Message::Transform(a) => {
+                if let Some(d) = &mut self.draft {
+                    if let Some(out) = crate::actions::transform(a, &d.content.text())
+                        .filter(|t| t.len() <= crate::history::MAX_ENTRY_BYTES)
+                    {
+                        d.content = widget::text_editor::Content::with_text(&out);
+                        d.error = false;
+                    } else {
+                        d.error = true;
+                    }
+                }
+            }
+            Message::OpenLink => {
+                if let Some(url) = self
+                    .draft
+                    .as_ref()
+                    .and_then(|d| crate::actions::link(&d.content.text()))
+                {
+                    tokio::task::spawn_blocking(move || {
+                        std::process::Command::new("xdg-open")
+                            .arg(url.as_str())
+                            .status()
+                    });
+                }
+            }
+            Message::SaveSnippet => {
+                if let Some(d) = &mut self.draft {
+                    if self
+                        .history
+                        .snippet(d.old.as_deref(), &d.name, &d.tags, d.content.text())
+                        && self.history.save(&self.last_deleted)
+                    {
+                        self.draft = None;
+                        self.search = "is:snippet ".into();
+                        self.selected = None;
+                    } else {
+                        d.error = true;
+                    }
+                }
+            }
+            Message::CopyDraft => {
+                if let Some(d) = &mut self.draft
+                    && self.pending.is_none()
+                {
+                    let text = d.content.text();
+                    if text.is_empty() || text.len() > crate::history::MAX_ENTRY_BYTES {
+                        d.error = true;
+                        return Task::none();
+                    }
+                    self.pending = Some((String::new(), self.popup));
+                    return Task::perform(
+                        async move {
+                            Message::Copied(
+                                tokio::task::spawn_blocking(move || {
+                                    let hash = clipboard::hash_text(&text);
+                                    clipboard::set_clipboard(&Clip::Text { text, html: None })
+                                        .then_some(hash)
+                                })
+                                .await
+                                .ok()
+                                .flatten(),
+                            )
+                        },
+                        cosmic::Action::from,
+                    );
+                }
+            }
             Message::TogglePopup => {
+                self.draft = None;
                 self.purge_armed = false;
                 return if let Some(popup) = self.popup.take() {
                     destroy_popup(popup)
@@ -1019,6 +1259,7 @@ impl cosmic::Application for App {
             Message::PopupClosed(id) => {
                 if self.popup.as_ref() == Some(&id) {
                     self.popup = None;
+                    self.draft = None;
                 }
             }
             Message::Escape if self.show_settings => self.show_settings = false,
@@ -1103,6 +1344,21 @@ impl cosmic::Application for App {
                 }
             }
             Message::Copied(hash) => {
+                if let Some(d) = &mut self.draft {
+                    d.error = hash.is_none();
+                }
+                if hash.is_some() {
+                    self.draft = None;
+                }
+                if std::mem::take(&mut self.advancing)
+                    && hash.is_some()
+                    && self
+                        .pending
+                        .as_ref()
+                        .is_some_and(|(id, _)| Some(id) == self.marked.first())
+                {
+                    self.marked.remove(0);
+                }
                 if let Some((id, popup)) = self.pending.take()
                     && let Some(hash) = hash
                 {
@@ -1258,6 +1514,7 @@ impl cosmic::Application for App {
                 self.export_msg = Some(export_history(&self.history));
             }
         }
+        self.marked.retain(|id| self.history.get(id).is_some());
         if self.popup.is_some() && !self.show_settings {
             self.reconcile();
             if reveal && self.expanded.is_none() {

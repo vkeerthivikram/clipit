@@ -41,3 +41,9 @@ confirm-purge-history = Cancellare anche gli elementi fissati e la cronologia de
 cancel-purge-history = Annulla
 purged-history = Cronologia cancellata
 purge-history-failed = Impossibile cancellare tutta la cronologia: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet

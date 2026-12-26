@@ -32,3 +32,9 @@ confirm-purge-history = 同时删除已固定的项目和撤销记录？
 cancel-purge-history = 取消
 purged-history = 已清空历史
 purge-history-failed = 未能清空所有历史: { $error }
+
+open-link = Open in browser
+counts = words · characters
+snippet = Snippet name
+tags = Tags
+save-snippet = Save snippet
