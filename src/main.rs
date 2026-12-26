@@ -3,6 +3,7 @@ mod app;
 mod clipboard;
 mod history;
 mod i18n;
+mod picture;
 mod search;
 mod selection;
 

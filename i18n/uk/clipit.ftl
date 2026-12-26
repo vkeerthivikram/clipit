@@ -42,3 +42,4 @@ counts = words · characters
 snippet = Snippet name
 tags = Tags
 save-snippet = Save snippet
+temporary = Temporary text

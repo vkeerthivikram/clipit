@@ -395,6 +395,54 @@ impl History {
     }
 
     /// Display order: pinned first (most recent first inside each group).
+    pub fn usage(&self) -> (u64, u64) {
+        let mut text = 0;
+        let mut images = 0;
+        for e in &self.entries {
+            text += (e.text.len() + e.html.as_ref().map_or(0, String::len)) as u64;
+            images += self
+                .storage
+                .as_ref()
+                .and_then(|s| image_path(&s.dir, e.image.as_deref()))
+                .and_then(|p| p.metadata().ok())
+                .map_or(0, |m| m.len());
+        }
+        (text, images)
+    }
+    pub fn image_limits(&mut self, days: u64, max: usize) -> bool {
+        let before = self.entries.len();
+        let mut n = 0;
+        let cutoff = now_secs().saturating_sub(days.saturating_mul(86400));
+        self.entries.retain(|e| {
+            if e.kind != Kind::Image || e.pinned {
+                return true;
+            }
+            if days != 0 && e.ts <= cutoff {
+                return false;
+            }
+            n += 1;
+            max == 0 || n <= max
+        });
+        before != self.entries.len()
+    }
+    pub fn clean(&mut self, recent: bool) {
+        let cutoff = now_secs().saturating_sub(900);
+        let dir = self.storage.as_ref().map(|s| s.dir.clone());
+        self.entries.retain(|e| {
+            if e.pinned {
+                return true;
+            }
+            if recent {
+                return e.ts < cutoff;
+            }
+            let size = dir
+                .as_ref()
+                .and_then(|d| image_path(d, e.image.as_deref()))
+                .and_then(|p| p.metadata().ok())
+                .map_or(0, |m| m.len());
+            size <= 1_000_000 && e.text.len() + e.html.as_ref().map_or(0, String::len) <= 80_000
+        });
+    }
     pub fn ordered(&self) -> impl Iterator<Item = &Entry> {
         self.entries
             .iter()
@@ -840,5 +888,70 @@ mod tests {
         fs::remove_dir(&tmp).unwrap();
         history.save(&[]);
         assert!(!payload.exists());
+    }
+
+    #[test]
+    fn snippets_survive_cleanup_and_reload() {
+        let d = TestDir::new();
+        let mut h = History::load(&d.0);
+        assert!(h.snippet(None, "example", "dummy", String::from("alpha")));
+        assert!(!h.snippet(None, "example", "duplicate", "b".into()));
+        h.clear();
+        h.trim(0);
+        assert!(h.save(&[]));
+        drop(h);
+        let h = History::load(&d.0);
+        assert_eq!(h.display()[0].tags, "dummy");
+    }
+    #[test]
+    fn corrupt_snapshot_is_never_replaced() {
+        let d = TestDir::new();
+        let p = d.0.join("history.json");
+        write_private(&p, b"[broken").unwrap();
+        let h = History::load(&d.0);
+        h.save(&[]);
+        assert_eq!(std::fs::read(p).unwrap(), b"[broken");
+    }
+    #[test]
+    #[ignore = "manual 10k measurement"]
+    fn scale_10k() {
+        let d = TestDir::new();
+        let mut h = History::load(&d.0);
+        h.add_text("dummy".into(), None, &[]);
+        let sample = h.entries[0].clone();
+        h.entries = (0..10000)
+            .map(|n| Entry {
+                id: n.to_string(),
+                text: format!("dummy {n} {}", "x".repeat(120)),
+                ..sample.clone()
+            })
+            .collect();
+        let t = std::time::Instant::now();
+        assert!(h.save(&[]));
+        let save = t.elapsed();
+        drop(h);
+        let t = std::time::Instant::now();
+        let h = History::load(&d.0);
+        let load = t.elapsed();
+        assert_eq!(h.total(), 10000);
+        let t = std::time::Instant::now();
+        let n = h
+            .ordered()
+            .filter(|e| crate::search::matches(e, "absent"))
+            .count();
+        assert_eq!(n, 0);
+        let cold = t.elapsed();
+        let t = std::time::Instant::now();
+        for _ in 0..20 {
+            std::hint::black_box(
+                h.ordered()
+                    .filter(|e| crate::search::matches(e, "absent"))
+                    .count(),
+            );
+        }
+        eprintln!(
+            "save {save:?}, load {load:?}, cold {cold:?}, warm {:?}",
+            t.elapsed() / 20
+        );
     }
 }

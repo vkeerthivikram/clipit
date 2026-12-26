@@ -28,8 +28,10 @@ const EXPANDED_IMAGE_HEIGHT: f32 = 240.0;
 const THUMBNAIL_HEIGHT: f32 = 56.0;
 
 #[derive(Clone, Debug, CosmicConfigEntry, Eq, PartialEq)]
-#[version = 3]
+#[version = 4]
 pub struct Config {
+    pub image_days: u64,
+    pub image_count: usize,
     pub history_size: usize,
     pub poll_ms: u64,
     pub expire_days: u64,
@@ -41,6 +43,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            image_days: 0,
+            image_count: 0,
             history_size: 500,
             poll_ms: 800,
             expire_days: 0,
@@ -53,6 +57,12 @@ impl Default for Config {
 
 #[derive(Debug, Clone)]
 pub enum Message {
+    Temporary,
+    Clean(bool),
+    ImageDays,
+    ImageCount,
+    Picture(String, &'static str),
+    PictureReady(Id, String, Option<String>),
     TogglePopup,
     Edit,
     Input(widget::text_editor::Action),
@@ -120,6 +130,7 @@ impl Draft {
     }
 }
 pub struct App {
+    parked: Option<(History, std::time::Instant)>,
     draft: Option<Draft>,
     marked: Vec<String>,
     advancing: bool,
@@ -205,34 +216,37 @@ impl App {
                 r.push(widget::button::text(a).on_press(Message::Transform(a)))
             }));
         }
-        let content = widget::column::with_capacity(8)
-            .push(
-                widget::row::with_capacity(3)
-                    .push(widget::button::text("←").on_press(Message::Escape))
-                    .push(widget::button::text(fl!("copy")).on_press(Message::CopyDraft))
-                    .push_maybe(crate::actions::link(&t).map(|_| {
-                        widget::button::text(fl!("open-link")).on_press(Message::OpenLink)
-                    })),
-            )
-            .push(
-                widget::TextEditor::new(&d.content)
-                    .on_action(Message::Input)
-                    .height(Length::Fixed(142.)),
-            )
-            .push(widget::text::caption(format!(
-                "{} {} · {} {}",
-                if d.error { "⚠" } else { "" },
-                t.split_whitespace().count(),
-                t.chars().count(),
-                fl!("counts")
-            )))
-            .push(widget::scrollable(actions).height(Length::Fixed(140.)))
-            .push(widget::text_input(fl!("snippet"), &d.name).on_input(Message::Name))
-            .push(widget::text_input(fl!("tags"), &d.tags).on_input(Message::Tags))
-            .push(widget::button::text(fl!("save-snippet")).on_press(Message::SaveSnippet))
-            .spacing(5)
-            .padding(8)
-            .width(Length::Fixed(400.));
+        let content =
+            widget::column::with_capacity(8)
+                .push(
+                    widget::row::with_capacity(3)
+                        .push(widget::button::text("←").on_press(Message::Escape))
+                        .push(widget::button::text(fl!("copy")).on_press(Message::CopyDraft))
+                        .push_maybe(crate::actions::link(&t).map(|_| {
+                            widget::button::text(fl!("open-link")).on_press(Message::OpenLink)
+                        })),
+                )
+                .push(
+                    widget::TextEditor::new(&d.content)
+                        .on_action(Message::Input)
+                        .height(Length::Fixed(142.)),
+                )
+                .push(widget::text::caption(format!(
+                    "{} {} · {} {}",
+                    if d.error { "⚠" } else { "" },
+                    t.split_whitespace().count(),
+                    t.chars().count(),
+                    fl!("counts")
+                )))
+                .push(widget::scrollable(actions).height(Length::Fixed(140.)))
+                .push(widget::text_input(fl!("snippet"), &d.name).on_input(Message::Name))
+                .push(widget::text_input(fl!("tags"), &d.tags).on_input(Message::Tags))
+                .push_maybe(self.parked.is_none().then(|| {
+                    widget::button::text(fl!("save-snippet")).on_press(Message::SaveSnippet)
+                }))
+                .spacing(5)
+                .padding(8)
+                .width(Length::Fixed(400.));
         self.core.applet.popup_container(content).into()
     }
     fn search_view(&self) -> Element<'_, Message> {
@@ -266,11 +280,15 @@ impl App {
             }
         }
 
-        let stats = fl!(
-            "stats",
-            items = self.history.total(),
-            pinned = self.history.pinned_count(),
-        );
+        let stats = if self.parked.is_some() {
+            fl!("temporary")
+        } else {
+            fl!(
+                "stats",
+                items = self.history.total(),
+                pinned = self.history.pinned_count(),
+            )
+        };
 
         let mut footer = widget::row::with_capacity(5)
             .push_maybe(
@@ -460,6 +478,17 @@ impl App {
                 if let Some(path) =
                     crate::history::image_path(&crate::history::data_dir(), entry.image.as_deref())
                 {
+                    for group in ["HEX", "OCR", "QR", "PNG", "JPEG", "½ PNG"].chunks(3) {
+                        body = body.push(group.iter().fold(
+                            widget::row::with_capacity(3),
+                            |r, &action| {
+                                r.push(
+                                    widget::button::text(action)
+                                        .on_press(Message::Picture(entry.id.clone(), action)),
+                                )
+                            },
+                        ));
+                    }
                     body = body.push(
                         widget::image(image::Handle::from_path(path))
                             .height(Length::Fixed(EXPANDED_IMAGE_HEIGHT)),
@@ -576,21 +605,56 @@ impl App {
         patterns = patterns.push(widget::text::caption(fl!("ignore-hint")).width(Length::Fill));
 
         let mut data = widget::column::with_capacity(3).spacing(4);
-        data = data.push(
-            widget::button::custom(
+        let (text, images) = self.history.usage();
+        data = data
+            .push(widget::text::caption(format!("Aa {text} B · ▧ {images} B")))
+            .push(
                 widget::row::with_capacity(2)
                     .push(
-                        icon::from_name("document-save-symbolic")
-                            .size(14)
-                            .symbolic(true),
+                        widget::button::text(format!("▧ {}d", self.config.image_days))
+                            .on_press(Message::ImageDays),
                     )
-                    .push(widget::text::body(fl!("export-history")))
-                    .spacing(8),
+                    .push(
+                        widget::button::text(format!("▧ ×{}", self.config.image_count))
+                            .on_press(Message::ImageCount),
+                    ),
             )
-            .on_press(Message::Export)
-            .class(theme::Button::Text),
-        );
-        if self.purge_armed {
+            .push(
+                widget::row::with_capacity(2)
+                    .push(
+                        widget::button::text(format!("{} 15m", fl!("clear")))
+                            .on_press(Message::Clean(true)),
+                    )
+                    .push(
+                        widget::button::text(format!("{} >1MB / 80kB", fl!("clear")))
+                            .on_press(Message::Clean(false)),
+                    ),
+            )
+            .push(
+                widget::button::text(format!(
+                    "{} {}",
+                    fl!("temporary"),
+                    if self.parked.is_some() { "■" } else { "15m" }
+                ))
+                .on_press(Message::Temporary),
+            );
+        if self.parked.is_none() {
+            data = data.push(
+                widget::button::custom(
+                    widget::row::with_capacity(2)
+                        .push(
+                            icon::from_name("document-save-symbolic")
+                                .size(14)
+                                .symbolic(true),
+                        )
+                        .push(widget::text::body(fl!("export-history")))
+                        .spacing(8),
+                )
+                .on_press(Message::Export)
+                .class(theme::Button::Text),
+            );
+        }
+        if self.parked.is_none() && self.purge_armed {
             data = data
                 .push(widget::text::caption(fl!("confirm-purge-history")))
                 .push(widget::button::text(fl!("purge-history")).on_press(Message::ConfirmPurge))
@@ -598,7 +662,7 @@ impl App {
                     widget::button::text(fl!("cancel-purge-history"))
                         .on_press(Message::CancelPurge),
                 );
-        } else {
+        } else if self.parked.is_none() {
             data =
                 data.push(widget::button::text(fl!("purge-history")).on_press(Message::ArmPurge));
         }
@@ -738,7 +802,10 @@ impl App {
             .history
             .apply_limits(self.config.expire_days, self.config.history_size);
         let undo_expired = History::prune_undo(&mut self.last_deleted, self.config.expire_days);
-        if changed || undo_expired || self.retention_dirty {
+        let images = self
+            .history
+            .image_limits(self.config.image_days, self.config.image_count);
+        if changed || undo_expired || images || self.retention_dirty {
             self.retention_dirty = !self.history.save(&self.last_deleted);
         }
     }
@@ -909,6 +976,7 @@ impl Default for App {
     fn default() -> Self {
         Self {
             core: cosmic::Core::default(),
+            parked: None,
             draft: None,
             marked: Vec::new(),
             advancing: false,
@@ -956,6 +1024,15 @@ impl cosmic::Application for App {
         core: cosmic::Core,
         _flags: Self::Flags,
     ) -> (Self, Task<cosmic::Action<Self::Message>>) {
+        // Copy v3 preferences once, including ignore rules. Keep the original intact.
+        use cosmic_config::ConfigGet;
+        if let Ok(new) = cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
+            && new.get::<usize>("history_size").is_err()
+            && let Ok(old) = cosmic_config::Config::new(Self::APP_ID, 3)
+        {
+            let previous = Config::get_entry(&old).unwrap_or_else(|(_, v)| v);
+            let _ = previous.write_entry(&new);
+        }
         let config = cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
             .map(|context| match Config::get_entry(&context) {
                 Ok(config) => config,
@@ -964,8 +1041,9 @@ impl cosmic::Application for App {
             .unwrap_or_default();
 
         let mut history = History::load(&crate::history::data_dir());
-        let retention_dirty =
-            history.apply_limits(config.expire_days, config.history_size) && !history.save(&[]);
+        let retention_dirty = (history.apply_limits(config.expire_days, config.history_size)
+            | history.image_limits(config.image_days, config.image_count))
+            && !history.save(&[]);
 
         register_shortcut();
 
@@ -1018,14 +1096,18 @@ impl cosmic::Application for App {
             subs.push(
                 clipboard::watch(
                     self.config.poll_ms,
-                    self.config.capture_images,
+                    self.config.capture_images && self.parked.is_none(),
                     self.config.capture_primary,
                     self.capture_epoch,
                 )
                 .map(|(epoch, clip)| Message::ClipboardContent(epoch, clip)),
             );
         }
-        if self.config.expire_days != 0 || self.resume_at.is_some() {
+        if self.config.expire_days != 0
+            || self.config.image_days != 0
+            || self.resume_at.is_some()
+            || self.parked.is_some()
+        {
             subs.push(Subscription::run(expiry_stream));
         }
 
@@ -1180,6 +1262,7 @@ impl cosmic::Application for App {
                     });
                 }
             }
+            Message::SaveSnippet if self.parked.is_some() => {}
             Message::SaveSnippet => {
                 if let Some(d) = &mut self.draft {
                     if self
@@ -1276,7 +1359,83 @@ impl cosmic::Application for App {
                 self.config = config;
                 self.apply_retention();
             }
+            Message::Picture(id, action) => {
+                if let Some(popup) = self.popup
+                    && let Some(e) = self.history.get(&id)
+                    && let Some(path) =
+                        crate::history::image_path(&crate::history::data_dir(), e.image.as_deref())
+                {
+                    return Task::perform(
+                        async move {
+                            Message::PictureReady(
+                                popup,
+                                id,
+                                crate::picture::run(path, action).await,
+                            )
+                        },
+                        cosmic::Action::from,
+                    );
+                }
+            }
+            Message::PictureReady(popup, id, result) => {
+                if self.popup == Some(popup)
+                    && self.expanded.as_ref() == Some(&id)
+                    && self.history.get(&id).is_some()
+                    && self.draft.is_none()
+                    && !self.show_settings
+                    && !self.conceal
+                {
+                    let mut d = Draft::new(result.as_deref().unwrap_or_default());
+                    d.error = result.is_none();
+                    self.draft = Some(d);
+                }
+            }
+            Message::Temporary => {
+                self.capture_epoch = self.capture_epoch.wrapping_add(1);
+                self.last_deleted.clear();
+                self.marked.clear();
+                self.draft = None;
+                self.last_set = None;
+                self.search.clear();
+                self.selected = None;
+                self.expanded = None;
+                self.retry = None;
+                self.purge_armed = false;
+                self.export_msg = None;
+                if let Some((saved, _)) = self.parked.take() {
+                    self.history = saved;
+                    self.apply_retention();
+                } else {
+                    self.parked = Some((
+                        std::mem::take(&mut self.history),
+                        std::time::Instant::now() + std::time::Duration::from_secs(900),
+                    ));
+                }
+            }
+            Message::Clean(recent) => {
+                self.capture_epoch = self.capture_epoch.wrapping_add(1);
+                self.history.clean(recent);
+                self.last_deleted.clear();
+                self.retention_dirty = !self.history.save(&[]);
+            }
+            Message::ImageDays => {
+                self.config.image_days = cycle(&EXPIRE_PRESETS, self.config.image_days, 1);
+                self.write_config();
+                self.apply_retention();
+            }
+            Message::ImageCount => {
+                self.config.image_count = cycle(&[0, 10, 50, 100, 500], self.config.image_count, 1);
+                self.write_config();
+                self.apply_retention();
+            }
             Message::ExpiryTick => {
+                if self
+                    .parked
+                    .as_ref()
+                    .is_some_and(|(_, end)| std::time::Instant::now() >= *end)
+                {
+                    return self.update(Message::Temporary);
+                }
                 self.apply_retention();
                 if self
                     .resume_at
@@ -1322,6 +1481,8 @@ impl cosmic::Application for App {
                         self.last_set = None;
                         self.history.prune(self.config.expire_days);
                         self.history.trim(self.config.history_size);
+                        self.history
+                            .image_limits(self.config.image_days, self.config.image_count);
                         self.history.save(&self.last_deleted);
                     }
                 }
@@ -1333,6 +1494,8 @@ impl cosmic::Application for App {
                     if self.history.add_image(&bytes, format.ext()) {
                         self.history.prune(self.config.expire_days);
                         self.history.trim(self.config.history_size);
+                        self.history
+                            .image_limits(self.config.image_days, self.config.image_count);
                         self.history.save(&self.last_deleted);
                     }
                 }
@@ -1399,6 +1562,7 @@ impl cosmic::Application for App {
                 self.history.save(&self.last_deleted);
             }
             Message::ToggleExpand(id) => {
+                self.selected = Some(id.clone());
                 self.expanded = if self.expanded.as_deref() == Some(id.as_str()) {
                     None
                 } else {
@@ -1510,6 +1674,7 @@ impl cosmic::Application for App {
                 self.config.ignore_patterns.retain(|p| p != &pattern);
                 self.write_config();
             }
+            Message::Export if self.parked.is_some() => {}
             Message::Export => {
                 self.export_msg = Some(export_history(&self.history));
             }
