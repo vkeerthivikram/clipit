@@ -1,0 +1,17 @@
+name: Native checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y pkgconf cmake libexpat1-dev libfontconfig-dev libfreetype-dev libxkbcommon-dev libwayland-dev rpm zstd
+      - run: rustup toolchain install 1.101.0 --profile minimal --component clippy,rustfmt && rustup override set 1.101.0
+      - run: cargo fmt --check && cargo check --locked && cargo test --locked
+      - run: cargo clippy --all-targets --locked -- -W clippy::pedantic
+      - run: cargo build --release --locked && packaging/build --rpm
+      - run: cp target/packages/SHA256SUMS /tmp/first && packaging/build --rpm && diff /tmp/first target/packages/SHA256SUMS
