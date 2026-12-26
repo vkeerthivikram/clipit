@@ -1,0 +1,8 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export CLIPIT_DUMMY_FIXTURES
+CLIPIT_DUMMY_FIXTURES=$(mktemp -d)
+trap 'rm -rf -- "$CLIPIT_DUMMY_FIXTURES"' EXIT
+convert -size 600x120 xc:white -font DejaVu-Sans -fill black -pointsize 50 -gravity center -annotate 0 'DUMMY 42' "$CLIPIT_DUMMY_FIXTURES/ocr.png"
+qrencode -o "$CLIPIT_DUMMY_FIXTURES/qr.png" 'dummy QR 42'
+cargo test --locked offline_helpers -- --ignored

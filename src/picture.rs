@@ -138,4 +138,17 @@ mod tests {
         }
         assert!(decode(b"bad").is_none());
     }
+
+    #[tokio::test]
+    #[ignore = "run with tests/images and optional offline tools"]
+    async fn offline_helpers() {
+        let dir = std::path::PathBuf::from(std::env::var_os("CLIPIT_DUMMY_FIXTURES").unwrap());
+        for (file, action, expected) in [
+            ("ocr.png", "OCR", "DUMMY 42"),
+            ("qr.png", "QR", "dummy QR 42"),
+        ] {
+            let text = run(dir.join(file), action).await.unwrap();
+            assert_eq!(text.trim(), expected);
+        }
+    }
 }

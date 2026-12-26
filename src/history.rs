@@ -43,6 +43,8 @@ pub struct Entry {
     /// File name (inside the clipit data dir) of the image payload.
     #[serde(default)]
     pub image: Option<String>,
+    #[serde(skip)]
+    pub memory_image: Option<std::sync::Arc<[u8]>>,
     pub kind: Kind,
     pub pinned: bool,
     #[serde(default)]
@@ -227,8 +229,15 @@ impl History {
     /// `html` is the optional text/html alternative from the same copy.
     /// Returns whether the entry was recorded.
     pub fn add_text(&mut self, text: String, html: Option<String>, ignore: &[String]) -> bool {
-        let lower = text.to_lowercase();
-        let lower_html = html.as_deref().map(str::to_lowercase);
+        let lower = if ignore.is_empty() {
+            String::new()
+        } else {
+            text.to_lowercase()
+        };
+        let lower_html = html
+            .as_deref()
+            .filter(|_| !ignore.is_empty())
+            .map(str::to_lowercase);
         if ignore.iter().filter(|p| !p.trim().is_empty()).any(|p| {
             let pattern = p.trim().to_lowercase();
             lower.contains(&pattern)
@@ -247,6 +256,7 @@ impl History {
             text,
             html,
             image: None,
+            memory_image: None,
             kind: Kind::Text,
             pinned: false,
             ts: now_secs(),
@@ -254,6 +264,38 @@ impl History {
         true
     }
 
+    /// A temporary session cannot obtain a storage handle. Bound the
+    /// aggregate image memory even when users pin every temporary item.
+    pub fn add_volatile_image(&mut self, bytes: Vec<u8>) -> bool {
+        if self.storage.is_some() || bytes.len() > MAX_IMAGE_BYTES {
+            return false;
+        }
+        let id = hash_hex(&bytes);
+        let used: usize = self
+            .entries
+            .iter()
+            .filter(|e| e.id != id)
+            .filter_map(|e| e.memory_image.as_ref())
+            .map(|b| b.len())
+            .sum();
+        if used + bytes.len() > 32_000_000 {
+            return false;
+        }
+        self.insert(Entry {
+            id,
+            name: String::new(),
+            tags: String::new(),
+            index: Default::default(),
+            text: String::new(),
+            html: None,
+            image: None,
+            memory_image: Some(bytes.into()),
+            kind: Kind::Image,
+            pinned: false,
+            ts: now_secs(),
+        });
+        true
+    }
     /// Add image bytes as the newest entry. `format` picks the payload file
     /// extension. Returns whether it was recorded.
     pub fn add_image(&mut self, bytes: &[u8], ext: &str) -> bool {
@@ -282,6 +324,7 @@ impl History {
             text: String::new(),
             html: None,
             image: Some(file),
+            memory_image: None,
             kind: Kind::Image,
             pinned: false,
             ts: now_secs(),
@@ -327,6 +370,7 @@ impl History {
             ts: now_secs(),
             html: None,
             image: None,
+            memory_image: None,
         });
         true
     }
@@ -394,12 +438,22 @@ impl History {
         self.entries.len() != previous_size
     }
 
-    /// Display order: pinned first (most recent first inside each group).
+    pub fn prune_image_undo(undo: &mut Vec<Entry>, days: u64) -> bool {
+        if days == 0 {
+            return false;
+        }
+        let before = undo.len();
+        let cutoff = now_secs().saturating_sub(days.saturating_mul(86400));
+        undo.retain(|e| e.kind != Kind::Image || e.ts > cutoff);
+        undo.len() != before
+    }
+    /// Text and image payload bytes, excluding saved exports.
     pub fn usage(&self) -> (u64, u64) {
         let mut text = 0;
         let mut images = 0;
         for e in &self.entries {
             text += (e.text.len() + e.html.as_ref().map_or(0, String::len)) as u64;
+            images += e.memory_image.as_ref().map_or(0, |b| b.len() as u64);
             images += self
                 .storage
                 .as_ref()

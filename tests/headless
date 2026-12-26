@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+set -euo pipefail
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET SWAYSOCK DBUS_SESSION_BUS_ADDRESS
+export XDG_RUNTIME_DIR
+XDG_RUNTIME_DIR=$(mktemp -d /tmp/clipit-headless-XXXXXXXX)
+export WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDERER=pixman
+printf 'xwayland disable\n' > "$XDG_RUNTIME_DIR/fixture"
+sway -d -c "$XDG_RUNTIME_DIR/fixture" > "$XDG_RUNTIME_DIR/log" 2>&1 &
+pid=$!
+trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; rm -rf -- "$XDG_RUNTIME_DIR"' EXIT
+for n in {1..100};do
+ if [[ -S "$XDG_RUNTIME_DIR/wayland-1" ]];then
+  WAYLAND_DISPLAY=wayland-1 cargo test --locked disposable_wayland -- --ignored --nocapture
+  exit
+ fi
+ kill -0 "$pid" 2>/dev/null || break
+ sleep .1
+done
+cat "$XDG_RUNTIME_DIR/log"
+exit 1

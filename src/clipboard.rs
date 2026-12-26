@@ -108,7 +108,10 @@ pub fn set_clipboard(content: &Clip) -> bool {
     }
     for _ in 0..8 {
         if crate::selection::owns(&marker) {
-            let _ = copy_to(ClipboardType::Primary, content, &marker);
+            let mirror = content.clone();
+            std::thread::spawn(move || {
+                let _ = copy_to(ClipboardType::Primary, &mirror, &marker);
+            });
             return true;
         }
         std::thread::sleep(Duration::from_millis(12));
@@ -283,5 +286,97 @@ mod tests {
             assert_eq!(format.mime(), mime);
             assert_eq!(format.ext(), ext);
         }
+    }
+}
+
+#[cfg(test)]
+mod integration {
+    use super::*;
+    use wl_clipboard_rs::copy::{ClipboardType, MimeSource, MimeType, Options, Source};
+    // Never point this test at a session display. tests/headless creates a
+    // fresh private socket and a headless compositor with no desktop peers.
+    #[test]
+    #[ignore = "run only through tests/headless"]
+    fn disposable_wayland() {
+        let runtime = std::env::var("XDG_RUNTIME_DIR").unwrap();
+        assert!(runtime.starts_with("/tmp/clipit-headless-"));
+        assert_eq!(std::env::var("WAYLAND_DISPLAY").unwrap(), "wayland-1");
+        assert!(std::path::Path::new(&runtime).join("fixture").exists());
+        let put = |text: &str, primary: bool, secret: bool| {
+            let mut options = Options::new();
+            if primary {
+                options.clipboard(ClipboardType::Primary);
+            }
+            let source = |v: &str, mime_type| MimeSource {
+                source: Source::Bytes(v.as_bytes().into()),
+                mime_type,
+            };
+            let mut all = vec![
+                source(text, MimeType::Text),
+                source(
+                    &format!("<b>{text}</b>"),
+                    MimeType::Specific("text/html".into()),
+                ),
+            ];
+            if secret {
+                all.push(source(
+                    "secret",
+                    MimeType::Specific("x-kde-passwordManagerHint".into()),
+                ));
+            }
+            options.copy_multi(all).unwrap();
+        };
+        let pause = |n| std::thread::sleep(Duration::from_millis(n));
+        let start = || {
+            let (tx, rx) = tokio::sync::mpsc::channel(32);
+            std::thread::spawn(move || crate::selection::events(true, true, tx));
+            pause(150);
+            rx
+        };
+        put("dummy baseline", false, false);
+        pause(100);
+        let mut rx = start();
+        assert!(rx.try_recv().is_err());
+        put("dummy sensitive", false, true);
+        pause(100);
+        assert!(rx.try_recv().is_err());
+        put("dummy regular", false, false);
+        pause(150);
+        assert!(
+            matches!(rx.try_recv(),Ok(crate::selection::Payload::Text{text,html}) if text=="dummy regular"&&html.as_deref()==Some("<b>dummy regular</b>"))
+        );
+        put("dummy primary", true, false);
+        pause(150);
+        assert!(
+            matches!(rx.try_recv(),Ok(crate::selection::Payload::Text{text,html:None}) if text=="dummy primary")
+        );
+        drop(rx);
+        put("dummy paused", false, false);
+        pause(150);
+        let mut rx = start();
+        assert!(rx.try_recv().is_err());
+        assert!(set_clipboard(&Clip::Text {
+            text: "dummy self".into(),
+            html: None
+        }));
+        pause(100);
+        assert!(rx.try_recv().is_err());
+        let t = std::time::Instant::now();
+        for i in 0..20 {
+            put(&format!("dummy {i}"), false, false);
+            pause(25);
+        }
+        pause(200);
+        let mut seen = vec![];
+        while let Ok(crate::selection::Payload::Text { text, html }) = rx.try_recv() {
+            assert_eq!(html, Some(format!("<b>{text}</b>")));
+            seen.push(text);
+        }
+        eprintln!(
+            "burst {} of 20, 25 ms spacing, elapsed {:?}",
+            seen.len(),
+            t.elapsed()
+        );
+        assert!(!seen.is_empty());
     }
 }

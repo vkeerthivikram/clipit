@@ -134,6 +134,7 @@ pub struct App {
     draft: Option<Draft>,
     marked: Vec<String>,
     advancing: bool,
+    retry_queue: bool,
     core: cosmic::Core,
     popup: Option<Id>,
     config: Config,
@@ -204,8 +205,9 @@ fn cycle<T: Copy + PartialEq + PartialOrd>(presets: &[T], current: T, direction:
         .iter()
         .position(|p| *p >= current)
         .unwrap_or(presets.len() - 1);
-    let next = (idx as i32 + direction).clamp(0, presets.len() as i32 - 1);
-    presets[next as usize]
+    presets[idx
+        .saturating_add_signed(direction as isize)
+        .min(presets.len() - 1)]
 }
 
 fn step_button(id: &str, on_press: Message) -> Element<'static, Message> {
@@ -405,9 +407,11 @@ impl App {
                 widget::row::with_capacity(7)
                     .push(tool("✎", fl!("edit"), Message::Edit))
                     .push(tool("+", fl!("snippet"), Message::NewSnippet))
-                    .push(
-                        widget::button::text("★Aa").on_press(Message::Search("is:snippet ".into())),
-                    )
+                    .push(tool(
+                        "★Aa",
+                        fl!("snippet"),
+                        Message::Search("is:snippet ".into()),
+                    ))
                     .push(
                         widget::button::text(format!("☑ {}", self.marked.len()))
                             .on_press(Message::Mark),
@@ -416,12 +420,10 @@ impl App {
                         (!self.marked.is_empty()).then(|| tool("▶1", fl!("next"), Message::Next)),
                     )
                     .push_maybe(
-                        (!self.marked.is_empty())
-                            .then(|| widget::button::text("↵").on_press(Message::Merge("\n"))),
+                        (!self.marked.is_empty()).then(|| tool("↵", "↵", Message::Merge("\n"))),
                     )
                     .push_maybe(
-                        (!self.marked.is_empty())
-                            .then(|| widget::button::text(",").on_press(Message::Merge(", "))),
+                        (!self.marked.is_empty()).then(|| tool(",", ",", Message::Merge(", "))),
                     ),
             )
             .push(footer)
@@ -445,6 +447,12 @@ impl App {
             Element::from(widget::text::body("••••••"))
         } else {
             match entry.kind {
+                Kind::Image if entry.memory_image.is_some() => {
+                    Element::from(widget::text::body(format!(
+                        "▧  {} B",
+                        entry.memory_image.as_ref().map_or(0, |b| b.len())
+                    )))
+                }
                 Kind::Image => Element::from(
                     widget::image(image::Handle::from_path(
                         crate::history::image_path(
@@ -550,6 +558,14 @@ impl App {
     fn expanded_row(&self, entry: &Entry) -> Element<'_, Message> {
         let mut body = widget::column::with_capacity(2).spacing(4);
         match entry.kind {
+            Kind::Image if entry.memory_image.is_some() => {
+                if let Some(bytes) = &entry.memory_image {
+                    body = body.push(
+                        widget::image(image::Handle::from_bytes(bytes.to_vec()))
+                            .height(Length::Fixed(EXPANDED_IMAGE_HEIGHT)),
+                    );
+                }
+            }
             Kind::Image => {
                 if let Some(path) =
                     crate::history::image_path(&crate::history::data_dir(), entry.image.as_deref())
@@ -881,23 +897,24 @@ impl App {
             .history
             .apply_limits(self.config.expire_days, self.config.history_size);
         let undo_expired = History::prune_undo(&mut self.last_deleted, self.config.expire_days);
+        let image_expired =
+            History::prune_image_undo(&mut self.last_deleted, self.config.image_days);
         let images = self
             .history
             .image_limits(self.config.image_days, self.config.image_count);
-        if changed || undo_expired || images || self.retention_dirty {
+        if changed || undo_expired || image_expired || images || self.retention_dirty {
             self.retention_dirty = !self.history.save(&self.last_deleted);
         }
     }
 
     fn copy_entry(&mut self, id: &str, plain: bool) -> Task<cosmic::Action<Message>> {
-        let Some(entry) = self.history.get(id).cloned() else {
+        let Some(entry) = self.history.get(id) else {
             return Task::none();
         };
         if self.pending.is_some() {
             return Task::none();
         }
         self.selected = Some(id.to_owned());
-        self.reconcile();
         self.retry = Some((id.to_owned(), plain));
         let task = match entry.kind {
             Kind::Text => {
@@ -907,6 +924,15 @@ impl App {
                     html: if plain { None } else { entry.html.clone() },
                 };
                 tokio::task::spawn_blocking(move || clipboard::set_clipboard(&clip).then_some(hash))
+            }
+            Kind::Image if entry.memory_image.is_some() => {
+                let data = entry.memory_image.clone();
+                tokio::task::spawn_blocking(move || {
+                    let bytes = data?.to_vec();
+                    let hash = clipboard::hash_bytes(&bytes);
+                    let format = clipboard::sniff_format(&bytes)?;
+                    clipboard::set_clipboard(&Clip::Image { bytes, format }).then_some(hash)
+                })
             }
             Kind::Image => {
                 let Some(path) =
@@ -940,6 +966,7 @@ impl App {
                 })
             }
         };
+        self.reconcile();
         self.pending = Some((id.to_owned(), self.popup));
         Task::perform(
             async move { Message::Copied(task.await.ok().flatten()) },
@@ -987,9 +1014,11 @@ fn register_shortcut() {
         eprintln!("clipit: cannot open shortcuts config context");
         return;
     };
-    let mut custom: Shortcuts = context
-        .get("custom")
-        .unwrap_or_else(|_| Shortcuts::default());
+    let mut custom: Shortcuts = match context.get("custom") {
+        Ok(v) => v,
+        Err(cosmic_config::Error::NotFound) => Shortcuts::default(),
+        Err(_) => return,
+    };
     if custom
         .0
         .values()
@@ -999,6 +1028,9 @@ fn register_shortcut() {
     }
     match Binding::from_str("Super+V") {
         Ok(binding) => {
+            if shortcuts::shortcuts(&context).0.contains_key(&binding) {
+                return;
+            }
             custom.0.insert(binding, Action::Spawn(COMMAND.to_string()));
             if let Err(why) = context.set("custom", custom) {
                 eprintln!("clipit: cannot write shortcut: {why}");
@@ -1072,6 +1104,7 @@ impl Default for App {
             draft: None,
             marked: Vec::new(),
             advancing: false,
+            retry_queue: false,
             popup: None,
             config: Config::default(),
             history: History::default(),
@@ -1118,15 +1151,7 @@ impl cosmic::Application for App {
         core: cosmic::Core,
         _flags: Self::Flags,
     ) -> (Self, Task<cosmic::Action<Self::Message>>) {
-        // Copy v3 preferences once, including ignore rules. Keep the original intact.
-        use cosmic_config::ConfigGet;
-        if let Ok(new) = cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
-            && new.get::<usize>("history_size").is_err()
-            && let Ok(old) = cosmic_config::Config::new(Self::APP_ID, 3)
-        {
-            let previous = Config::get_entry(&old).unwrap_or_else(|(_, v)| v);
-            let _ = previous.write_entry(&new);
-        }
+        // cosmic-config resolves absent keys from v3 before using defaults.
         let config = cosmic_config::Config::new(Self::APP_ID, Config::VERSION)
             .map(|context| match Config::get_entry(&context) {
                 Ok(config) => config,
@@ -1190,7 +1215,7 @@ impl cosmic::Application for App {
             subs.push(
                 clipboard::watch(
                     self.config.poll_ms,
-                    self.config.capture_images && self.parked.is_none(),
+                    self.config.capture_images,
                     self.config.capture_primary,
                     self.capture_epoch,
                 )
@@ -1199,6 +1224,7 @@ impl cosmic::Application for App {
         }
         if self.config.expire_days != 0
             || self.config.image_days != 0
+            || self.retention_dirty
             || self.resume_at.is_some()
             || self.parked.is_some()
         {
@@ -1506,10 +1532,15 @@ impl cosmic::Application for App {
             Message::Temporary => {
                 self.capture_epoch = self.capture_epoch.wrapping_add(1);
                 self.last_deleted.clear();
+                if self.pending.is_some() {
+                    self.pending = Some((String::new(), None));
+                }
+                self.advancing = false;
                 self.marked.clear();
                 self.draft = None;
                 self.last_set = None;
                 self.search.clear();
+                self.ignore_input.clear();
                 self.selected = None;
                 self.expanded = None;
                 self.retry = None;
@@ -1586,6 +1617,14 @@ impl cosmic::Application for App {
             }
             Message::ClipboardContent(epoch, _)
                 if self.capture_paused || epoch != self.capture_epoch => {}
+            Message::ClipboardContent(_, _)
+                if self
+                    .parked
+                    .as_ref()
+                    .is_some_and(|(_, deadline)| *deadline <= std::time::Instant::now()) =>
+            {
+                return self.update(Message::Temporary);
+            }
             Message::ClipboardContent(_, content) => match content {
                 Clip::Text { text, html } => {
                     let hash = clipboard::hash_text(&text);
@@ -1604,7 +1643,7 @@ impl cosmic::Application for App {
                         self.history.trim(self.config.history_size);
                         self.history
                             .image_limits(self.config.image_days, self.config.image_count);
-                        self.history.save(&self.last_deleted);
+                        self.retention_dirty = !self.history.save(&self.last_deleted);
                     }
                 }
                 Clip::Image { bytes, format } => {
@@ -1612,28 +1651,41 @@ impl cosmic::Application for App {
                         return Task::none();
                     }
                     self.last_set = None;
-                    if self.history.add_image(&bytes, format.ext()) {
+                    let added = if self.parked.is_some() {
+                        self.history.add_volatile_image(bytes)
+                    } else {
+                        self.history.add_image(&bytes, format.ext())
+                    };
+                    if added {
                         self.history.prune(self.config.expire_days);
                         self.history.trim(self.config.history_size);
                         self.history
                             .image_limits(self.config.image_days, self.config.image_count);
-                        self.history.save(&self.last_deleted);
+                        self.retention_dirty = !self.history.save(&self.last_deleted);
                     }
                 }
             },
             Message::Copy(id) => return self.copy_entry(&id, false),
             Message::Retry => {
                 if let Some((id, plain)) = self.retry.clone() {
+                    self.advancing = self.retry_queue;
                     return self.copy_entry(&id, plain);
                 }
             }
             Message::Copied(hash) => {
-                if let Some(d) = &mut self.draft {
-                    d.error = hash.is_none();
+                if self
+                    .pending
+                    .as_ref()
+                    .is_some_and(|(id, open)| id.is_empty() && *open == self.popup)
+                {
+                    if let Some(d) = &mut self.draft {
+                        d.error = hash.is_none();
+                    }
+                    if hash.is_some() {
+                        self.draft = None;
+                    }
                 }
-                if hash.is_some() {
-                    self.draft = None;
-                }
+                self.retry_queue = self.advancing && hash.is_none();
                 if std::mem::take(&mut self.advancing)
                     && hash.is_some()
                     && self
@@ -1650,7 +1702,7 @@ impl cosmic::Application for App {
                     self.retry = None;
                     if let Some(entry) = self.history.get(&id).cloned() {
                         self.history.restore(entry);
-                        self.history.save(&self.last_deleted);
+                        self.retention_dirty = !self.history.save(&self.last_deleted);
                     }
                     if popup == self.popup
                         && let Some(open) = self.popup.take()
@@ -1675,7 +1727,10 @@ impl cosmic::Application for App {
                 self.apply_retention();
                 if let Some(entry) = self.last_deleted.pop() {
                     self.history.restore(entry);
-                    self.history.save(&self.last_deleted);
+                    self.history.trim(self.config.history_size);
+                    self.history
+                        .image_limits(self.config.image_days, self.config.image_count);
+                    self.retention_dirty = !self.history.save(&self.last_deleted);
                 }
             }
             Message::TogglePin(id) => {
@@ -1807,12 +1862,12 @@ impl cosmic::Application for App {
             }
             if reveal && self.expanded.is_none() {
                 use cosmic::iced::widget::operation::{AbsoluteOffset, scroll_to};
-                let i = self.current - self.start();
+                let i = self.current.saturating_sub(self.start());
                 return scroll_to(
                     TextInputId::new("results"),
                     AbsoluteOffset {
                         x: 0.,
-                        y: i.saturating_sub(2) as f32 * 72.,
+                        y: f32::from(u16::try_from(i.saturating_sub(2)).unwrap_or_default()) * 72.,
                     },
                 );
             }
@@ -1867,8 +1922,10 @@ mod tests {
     use cosmic::Application;
     #[test]
     fn search_and_failure_preserve_identity() {
-        let mut a = App::default();
-        a.popup = Some(Id::unique());
+        let mut a = App {
+            popup: Some(Id::unique()),
+            ..App::default()
+        };
         for t in ["dummy a", "dummy b"] {
             a.history.add_text(t.into(), None, &[]);
         }
@@ -1887,5 +1944,86 @@ mod tests {
         assert!(a.popup.is_some() && a.retry.is_some());
         assert_eq!(a.visible()[0].text, "dummy c");
         assert_eq!(a.selected, Some(second));
+    }
+
+    #[test]
+    fn temporary_drops_every_buffer_and_stale_events() {
+        let mut a = App::default();
+        a.history.add_text("regular".into(), None, &[]);
+        let _ = a.update(Message::Temporary);
+        assert_eq!(a.history.total(), 0);
+        let input = |epoch| {
+            Message::ClipboardContent(
+                epoch,
+                Clip::Text {
+                    text: "dummy secret".into(),
+                    html: None,
+                },
+            )
+        };
+        let _ = a.update(input(0));
+        assert_eq!(a.history.total(), 0);
+        let _ = a.update(input(a.capture_epoch));
+        assert_eq!(a.history.total(), 1);
+        let _ = a.update(Message::ClipboardContent(
+            a.capture_epoch,
+            Clip::Image {
+                bytes: vec![1, 2],
+                format: clipboard::ImageFormat::Png,
+            },
+        ));
+        assert_eq!(a.history.usage().1, 2);
+        let _ = a.update(Message::Export);
+        assert!(a.export_msg.is_none());
+        a.draft = Some(Draft::new("dummy draft"));
+        a.parked.as_mut().unwrap().1 = std::time::Instant::now();
+        let _ = a.update(Message::ExpiryTick);
+        assert!(a.draft.is_none());
+        assert_eq!(a.history.display()[0].text, "regular");
+        let _ = a.update(Message::PauseFor(5));
+        let stale = a.capture_epoch;
+        a.resume_at = Some(std::time::Instant::now());
+        let _ = a.update(Message::ExpiryTick);
+        assert!(!a.capture_paused);
+        let _ = a.update(input(stale));
+        assert_eq!(a.history.total(), 1);
+    }
+    #[test]
+    fn navigate_past_render_limit_and_merge_in_mark_order() {
+        let mut a = App {
+            popup: Some(Id::unique()),
+            ..App::default()
+        };
+        for n in 0..300 {
+            a.history.add_text(format!("dummy {n}"), None, &[]);
+        }
+        a.reconcile();
+        let _ = a.update(Message::Mark);
+        for _ in 0..250 {
+            let _ = a.update(Message::NavDown);
+        }
+        assert_eq!(a.current, 250);
+        assert!(
+            a.visible()
+                .iter()
+                .any(|e| Some(&e.id) == a.selected.as_ref())
+        );
+        let _ = a.update(Message::Mark);
+        let _ = a.update(Message::Merge(", "));
+        assert_eq!(
+            a.draft.as_ref().unwrap().content.text(),
+            "dummy 299, dummy 49"
+        );
+        let _ = a.update(Message::Escape);
+        let id = a.marked[0].clone();
+        a.pending = Some((id.clone(), a.popup));
+        a.advancing = true;
+        let _ = a.update(Message::Copied(None));
+        assert_eq!(a.marked.len(), 2);
+        a.pending = Some((id, a.popup));
+        a.advancing = true;
+        let _ = a.update(Message::Copied(Some(1)));
+        assert_eq!(a.marked.len(), 1);
+        assert!(a.popup.is_none());
     }
 }
