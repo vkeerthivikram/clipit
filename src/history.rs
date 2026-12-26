@@ -443,6 +443,28 @@ impl History {
             size <= 1_000_000 && e.text.len() + e.html.as_ref().map_or(0, String::len) <= 80_000
         });
     }
+    pub fn ranked(&self, q: &str) -> Vec<usize> {
+        let mut pins = Vec::new();
+        let mut rest = Vec::new();
+        for (i, e) in self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| crate::search::matches(e, q))
+        {
+            if e.pinned {
+                pins.push(i);
+            } else {
+                rest.push(i);
+            }
+        }
+        pins.extend(rest);
+        pins
+    }
+    pub fn at(&self, i: usize) -> Option<&Entry> {
+        self.entries.get(i)
+    }
+    #[cfg(test)]
     pub fn ordered(&self) -> impl Iterator<Item = &Entry> {
         self.entries
             .iter()

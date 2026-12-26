@@ -53,6 +53,20 @@ impl Index {
         Self { kind, lower }
     }
 }
+pub fn swatch(text: &str) -> Option<cosmic::iced::Color> {
+    let raw = text.trim().strip_prefix('#')?;
+    let hex = if matches!(raw.len(), 3 | 4) {
+        raw.chars().flat_map(|c| [c, c]).collect::<String>()
+    } else {
+        raw.to_string()
+    };
+    let component = |start| u8::from_str_radix(hex.get(start..start + 2)?, 16).ok();
+    Some(cosmic::iced::Color::from_rgb8(
+        component(0)?,
+        component(2)?,
+        component(4)?,
+    ))
+}
 pub fn index(e: &Entry) -> &Index {
     e.index.get_or_init(|| Index::new(e))
 }
@@ -62,9 +76,10 @@ fn fuzzy(s: &str, q: &str) -> bool {
 }
 pub fn matches(e: &Entry, q: &str) -> bool {
     q.split_whitespace().all(|word| match word {
-        "today" => chrono::DateTime::from_timestamp(e.ts as i64, 0).is_some_and(|t| {
-            t.with_timezone(&chrono::Local).date_naive() == chrono::Local::now().date_naive()
-        }),
+        "today" => chrono::DateTime::from_timestamp(i64::try_from(e.ts).unwrap_or(i64::MAX), 0)
+            .is_some_and(|t| {
+                t.with_timezone(&chrono::Local).date_naive() == chrono::Local::now().date_naive()
+            }),
         "is:pinned" => e.pinned,
         "is:snippet" => !e.name.is_empty(),
         _ => {

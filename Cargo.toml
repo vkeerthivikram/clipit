@@ -36,6 +36,7 @@ git = "https://github.com/pop-os/cosmic-settings-daemon"
 git = "https://github.com/pop-os/libcosmic.git"
 default-features = false
 features = [
+    "a11y",
     "applet",
     "applet-token",
     "dbus-config",

@@ -150,6 +150,8 @@ pub struct App {
     expanded_html: bool,
     /// Stable history ID selected by keyboard or mouse.
     selected: Option<String>,
+    results: Vec<usize>,
+    current: usize,
     pending: Option<(String, Option<Id>)>,
     retry: Option<(String, bool)>,
     /// Recently deleted entries for undo, newest delete first.
@@ -166,10 +168,31 @@ pub struct App {
     purge_msg: Option<String>,
 }
 
-fn position(rows: &[&Entry], id: Option<&str>) -> usize {
-    rows.iter()
-        .position(|row| Some(row.id.as_str()) == id)
-        .unwrap_or_default()
+fn tool<'a>(
+    label: impl Into<String>,
+    name: impl Into<String>,
+    action: Message,
+) -> Element<'a, Message> {
+    widget::button::custom(widget::text::body(label.into()))
+        .padding([5, 9])
+        .name(name.into())
+        .on_press(action)
+        .class(theme::Button::Text)
+        .into()
+}
+fn direction() -> Alignment {
+    use i18n_embed::LanguageLoader;
+    if matches!(
+        crate::i18n::LANGUAGE_LOADER
+            .current_language()
+            .language
+            .as_str(),
+        "ar" | "he"
+    ) {
+        Alignment::End
+    } else {
+        Alignment::Start
+    }
 }
 fn localized_time(entry: &Entry) -> String {
     let time = rel_time(entry.ts);
@@ -194,12 +217,17 @@ fn step_button(id: &str, on_press: Message) -> Element<'static, Message> {
 
 impl App {
     /// Entries visible in the popup (search filter + pin order + render cap).
+    fn start(&self) -> usize {
+        self.current
+            .saturating_sub(MAX_RENDER / 2)
+            .min(self.results.len().saturating_sub(MAX_RENDER))
+    }
     fn visible(&self) -> Vec<&Entry> {
-        let query = self.search.trim().to_lowercase();
-        self.history
-            .ordered()
-            .filter(|e| crate::search::matches(e, &query))
+        self.results
+            .iter()
+            .skip(self.start())
             .take(MAX_RENDER)
+            .filter_map(|&i| self.history.at(i))
             .collect()
     }
     fn write_config(&self) {
@@ -295,10 +323,7 @@ impl App {
                 self.retry
                     .as_ref()
                     .filter(|_| self.pending.is_none())
-                    .map(|_| {
-                        widget::button::text(format!("⚠ ↻ {}", fl!("copy")))
-                            .on_press(Message::Retry)
-                    }),
+                    .map(|_| tool("⚠ ↻", fl!("retry"), Message::Retry)),
             )
             .push(widget::text::caption(stats))
             .push(widget::space::horizontal().width(Length::Fill))
@@ -311,6 +336,7 @@ impl App {
                         .size(14)
                         .symbolic(true),
                 )
+                .name(fl!("undo"))
                 .on_press(Message::UndoDelete)
                 .class(theme::Button::Text),
             );
@@ -320,6 +346,7 @@ impl App {
                 widget::button::custom(
                     icon::from_name("settings-symbolic").size(14).symbolic(true),
                 )
+                .name(fl!("settings"))
                 .on_press(Message::ShowSettings(true))
                 .class(theme::Button::Text),
             )
@@ -347,15 +374,24 @@ impl App {
                 ]
                 .into_iter()
                 .fold(widget::row::with_capacity(8), |row, (label, q)| {
-                    row.push(widget::button::text(label).on_press(Message::Search(q.into())))
+                    row.push(tool(
+                        label,
+                        if q.is_empty() {
+                            fl!("history-section")
+                        } else {
+                            q.into()
+                        },
+                        Message::Search(q.into()),
+                    ))
                 })
-                .push(
-                    widget::button::text(if self.conceal { "◉" } else { "◌" })
-                        .on_press(Message::Conceal),
-                )
+                .push(tool(
+                    if self.conceal { "◉" } else { "◌" },
+                    fl!("hide"),
+                    Message::Conceal,
+                ))
                 .push_maybe(
                     self.capture_paused
-                        .then(|| widget::button::text("▶").on_press(Message::PauseCapture(false))),
+                        .then(|| tool("▶", fl!("resume"), Message::PauseCapture(false))),
                 ),
             )
             .push(
@@ -367,8 +403,8 @@ impl App {
             .push(widget::divider::horizontal::default())
             .push(
                 widget::row::with_capacity(7)
-                    .push(widget::button::text("✎").on_press(Message::Edit))
-                    .push(widget::button::text("+").on_press(Message::NewSnippet))
+                    .push(tool("✎", fl!("edit"), Message::Edit))
+                    .push(tool("+", fl!("snippet"), Message::NewSnippet))
                     .push(
                         widget::button::text("★Aa").on_press(Message::Search("is:snippet ".into())),
                     )
@@ -377,8 +413,7 @@ impl App {
                             .on_press(Message::Mark),
                     )
                     .push_maybe(
-                        (!self.marked.is_empty())
-                            .then(|| widget::button::text("▶1").on_press(Message::Next)),
+                        (!self.marked.is_empty()).then(|| tool("▶1", fl!("next"), Message::Next)),
                     )
                     .push_maybe(
                         (!self.marked.is_empty())
@@ -421,21 +456,59 @@ impl App {
                     .height(Length::Fixed(THUMBNAIL_HEIGHT)),
                 ),
                 Kind::Text => widget::column::with_capacity(2)
-                    .push(widget::text::body(crate::search::preview(
-                        entry,
-                        &self.search,
-                    )))
+                    .push(
+                        widget::text::body(format!(
+                            "\u{2068}{}\u{2069}",
+                            crate::search::preview(entry, &self.search)
+                        ))
+                        .wrapping(cosmic::iced::widget::text::Wrapping::None),
+                    )
                     .push_maybe((!time.is_empty()).then(|| widget::text::caption(time.clone())))
                     .into(),
             }
         };
 
+        let kind = crate::search::index(entry).kind;
+        let icon = match kind {
+            "url" => "↗",
+            "image" => "▧",
+            "email" => "@",
+            "json" => "{}",
+            "code" => "</>",
+            "color" => "■",
+            "command" => "$",
+            "path" => "/",
+            _ => "Aa",
+        };
+        let badge = self
+            .marked
+            .iter()
+            .position(|id| id == &entry.id)
+            .map_or_else(|| icon.to_string(), |i| format!("✓{}", i + 1));
+        let color = if !self.conceal && kind == "color" {
+            crate::search::swatch(&entry.text)
+        } else {
+            None
+        };
         widget::row::with_capacity(4)
             .push(
                 widget::button::custom(
-                    widget::container(content)
-                        .align_x(Alignment::Start)
-                        .width(Length::Fill),
+                    widget::container(
+                        widget::row::with_capacity(2)
+                            .spacing(6)
+                            .align_y(Alignment::Center)
+                            .push(
+                                widget::text::caption(if self.conceal {
+                                    "•".into()
+                                } else {
+                                    badge
+                                })
+                                .class(color.map(theme::Text::from).unwrap_or_default()),
+                            )
+                            .push(content),
+                    )
+                    .align_x(direction())
+                    .width(Length::Fill),
                 )
                 .on_press(Message::Copy(entry.id.clone()))
                 .class(if selected {
@@ -447,6 +520,7 @@ impl App {
             )
             .push(
                 widget::button::custom(pin_icon(entry.pinned))
+                    .name(fl!("pin"))
                     .on_press(Message::TogglePin(entry.id.clone()))
                     .class(theme::Button::Text),
             )
@@ -454,6 +528,7 @@ impl App {
                 widget::button::custom(
                     icon::from_name("pan-down-symbolic").size(16).symbolic(true),
                 )
+                .name(fl!("expand"))
                 .on_press(Message::ToggleExpand(entry.id.clone()))
                 .class(theme::Button::Text),
             )
@@ -463,6 +538,7 @@ impl App {
                         .size(16)
                         .symbolic(true),
                 )
+                .name(fl!("delete"))
                 .on_press(Message::Delete(entry.id.clone()))
                 .class(theme::Button::Text),
             )
@@ -541,11 +617,13 @@ impl App {
         actions = actions.push(widget::space::horizontal().width(Length::Fill));
         actions = actions.push(
             widget::button::custom(icon::from_name("pan-up-symbolic").size(16).symbolic(true))
+                .name(fl!("expand"))
                 .on_press(Message::ToggleExpand(entry.id.clone()))
                 .class(theme::Button::Text),
         );
         actions = actions.push(
             widget::button::custom(pin_icon(entry.pinned))
+                .name(fl!("pin"))
                 .on_press(Message::TogglePin(entry.id.clone()))
                 .class(theme::Button::Text),
         );
@@ -555,6 +633,7 @@ impl App {
                     .size(16)
                     .symbolic(true),
             )
+            .name(fl!("delete"))
             .on_press(Message::Delete(entry.id.clone()))
             .class(theme::Button::Text),
         );
@@ -818,6 +897,7 @@ impl App {
             return Task::none();
         }
         self.selected = Some(id.to_owned());
+        self.reconcile();
         self.retry = Some((id.to_owned(), plain));
         let task = match entry.kind {
             Kind::Text => {
@@ -867,9 +947,21 @@ impl App {
         )
     }
     fn reconcile(&mut self) {
-        let rows = self.visible();
-        self.selected = rows
-            .get(position(&rows, self.selected.as_deref()))
+        let query = self.search.trim().to_lowercase();
+        self.results = self.history.ranked(&query);
+        self.current = self
+            .results
+            .iter()
+            .position(|&i| {
+                self.history
+                    .at(i)
+                    .is_some_and(|e| Some(&e.id) == self.selected.as_ref())
+            })
+            .unwrap_or_default();
+        self.selected = self
+            .results
+            .get(self.current)
+            .and_then(|&i| self.history.at(i))
             .map(|e| e.id.clone());
     }
 }
@@ -989,6 +1081,8 @@ impl Default for App {
             expanded: None,
             expanded_html: false,
             selected: None,
+            results: Vec::new(),
+            current: 0,
             pending: None,
             retry: None,
             last_deleted: Vec::new(),
@@ -1156,6 +1250,25 @@ impl cosmic::Application for App {
     }
 
     fn update(&mut self, message: Self::Message) -> Task<cosmic::Action<Self::Message>> {
+        let refresh = matches!(
+            message,
+            Message::Search(_)
+                | Message::ClipboardContent(..)
+                | Message::ExpiryTick
+                | Message::Delete(_)
+                | Message::UndoDelete
+                | Message::TogglePin(_)
+                | Message::ToggleExpand(_)
+                | Message::Config(_)
+                | Message::Copied(_)
+                | Message::ClearHistory
+                | Message::ConfirmPurge
+                | Message::Temporary
+                | Message::SaveSnippet
+                | Message::ShowSettings(false)
+                | Message::Escape
+                | Message::Clean(_)
+        );
         let reveal = matches!(
             message,
             Message::NavUp
@@ -1419,12 +1532,20 @@ impl cosmic::Application for App {
                 self.retention_dirty = !self.history.save(&[]);
             }
             Message::ImageDays => {
-                self.config.image_days = cycle(&EXPIRE_PRESETS, self.config.image_days, 1);
+                self.config.image_days = if self.config.image_days >= 30 {
+                    0
+                } else {
+                    cycle(&EXPIRE_PRESETS, self.config.image_days, 1)
+                };
                 self.write_config();
                 self.apply_retention();
             }
             Message::ImageCount => {
-                self.config.image_count = cycle(&[0, 10, 50, 100, 500], self.config.image_count, 1);
+                self.config.image_count = if self.config.image_count >= 500 {
+                    0
+                } else {
+                    cycle(&[0, 10, 50, 100, 500], self.config.image_count, 1)
+                };
                 self.write_config();
                 self.apply_retention();
             }
@@ -1610,14 +1731,14 @@ impl cosmic::Application for App {
                 self.retry = None;
             }
             Message::NavUp | Message::NavDown if !self.show_settings => {
-                let rows = self.visible();
-                let i = position(&rows, self.selected.as_deref());
+                let i = self.current;
                 let next = if matches!(message, Message::NavDown) {
                     i + 1
                 } else {
                     i.saturating_sub(1)
                 };
-                if let Some(e) = rows.get(next) {
+                if let Some(e) = self.results.get(next).and_then(|&i| self.history.at(i)) {
+                    self.current = next;
                     self.selected = Some(e.id.clone());
                     self.expanded = None;
                 }
@@ -1681,10 +1802,12 @@ impl cosmic::Application for App {
         }
         self.marked.retain(|id| self.history.get(id).is_some());
         if self.popup.is_some() && !self.show_settings {
-            self.reconcile();
+            if refresh {
+                self.reconcile();
+            }
             if reveal && self.expanded.is_none() {
                 use cosmic::iced::widget::operation::{AbsoluteOffset, scroll_to};
-                let i = position(&self.visible(), self.selected.as_deref());
+                let i = self.current - self.start();
                 return scroll_to(
                     TextInputId::new("results"),
                     AbsoluteOffset {
