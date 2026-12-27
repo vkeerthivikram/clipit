@@ -3,7 +3,7 @@ Version: %{appversion}
 Release: 1
 Summary: Local clipboard manager for COSMIC
 License: MIT
-Requires: libxkbcommon, wayland-libs, fontconfig, freetype, glibc >= 2.39
+Requires: libxkbcommon, wayland-libs, fontconfig, freetype, glibc >= %{glibc_min}
 AutoReqProv: no
 %global debug_package %{nil}
 %global __os_install_post %{nil}

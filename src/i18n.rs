@@ -40,12 +40,57 @@ macro_rules! fl {
     };
 }
 
+/// Translate only the displayed action, keeping the transformation key intact.
+pub fn action_label(action: &str) -> String {
+    match action {
+        "Aa→AA" => crate::fl!("action-uppercase"),
+        "Aa→aa" => crate::fl!("action-lowercase"),
+        "trim" => crate::fl!("action-trim"),
+        "A–Z" => crate::fl!("action-sort-lines"),
+        "uniq" => crate::fl!("action-unique-lines"),
+        "JSON" => crate::fl!("action-json-format"),
+        "JSON↘" => crate::fl!("action-json-minify"),
+        "Base64+" => crate::fl!("action-base64-encode"),
+        "Base64−" => crate::fl!("action-base64-decode"),
+        "URL+" => crate::fl!("action-url-encode"),
+        "URL−" => crate::fl!("action-url-decode"),
+        "escape" => crate::fl!("action-escape"),
+        "unescape" => crate::fl!("action-unescape"),
+        "Unix→ISO" => crate::fl!("action-unix-to-iso"),
+        "ISO→Unix" => crate::fl!("action-iso-to-unix"),
+        "snake_case" => crate::fl!("action-snake"),
+        "kebab-case" => crate::fl!("action-kebab"),
+        "camelCase" => crate::fl!("action-camel"),
+        "PascalCase" => crate::fl!("action-pascal"),
+        "domain" => crate::fl!("action-domain"),
+        "−utm" => crate::fl!("action-remove-tracking"),
+        "Markdown" => crate::fl!("action-markdown"),
+        _ => action.to_owned(),
+    }
+}
+
+/// Filter queries always use the original type names, even in translated UIs.
+pub fn kind_label(kind: &str) -> String {
+    match kind {
+        "text" => crate::fl!("kind-text"),
+        "image" => crate::fl!("kind-image"),
+        "url" => crate::fl!("kind-url"),
+        "email" => crate::fl!("kind-email"),
+        "color" => crate::fl!("kind-color"),
+        "path" => crate::fl!("kind-path"),
+        "command" => crate::fl!("kind-command"),
+        "code" => crate::fl!("kind-code"),
+        "json" => crate::fl!("kind-json"),
+        _ => kind.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{DefaultLocalizer, FluentLanguageLoader, Localizations, fluent_language_loader};
     use i18n_embed::{LanguageLoader, Localizer};
 
-    fn strip(s: String) -> String {
+    fn strip(s: &str) -> String {
         s.replace(['\u{2068}', '\u{2069}'], "")
     }
 
@@ -58,37 +103,58 @@ mod tests {
     #[test]
     fn plurals_resolve_by_number() {
         assert_eq!(
-            strip(crate::fl!("stats", items = 3, pinned = 1)),
+            strip(&crate::fl!("stats", items = 3, pinned = 1)),
             "3 items · 1 pin"
         );
         assert_eq!(
-            strip(crate::fl!("stats", items = 1, pinned = 0)),
+            strip(&crate::fl!("stats", items = 1, pinned = 0)),
             "1 item · 0 pins"
         );
-        assert_eq!(strip(crate::fl!("expire-days", days = 7)), "7 days");
-        assert_eq!(strip(crate::fl!("expire-days", days = 1)), "1 day");
+        assert_eq!(strip(&crate::fl!("expire-days", days = 7)), "7 days");
+        assert_eq!(strip(&crate::fl!("expire-days", days = 1)), "1 day");
+    }
+
+    #[test]
+    fn display_labels_preserve_query_and_transform_keys() {
+        assert_eq!(super::action_label("uniq"), "Unique lines");
+        assert_eq!(
+            crate::actions::transform("uniq", "b\nb").as_deref(),
+            Some("b")
+        );
+        assert_eq!(super::kind_label("url"), "Link");
+        let mut history = crate::history::History::default();
+        history.add_text("https://example.org/".into(), None, &[]);
+        assert_eq!(history.ranked("type:url"), [0]);
     }
 
     #[test]
     fn all_locales_cover_every_message() {
-        let ids = |path: &std::path::Path| {
-            let content = std::fs::read_to_string(path)
-                .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
-            let mut set = std::collections::BTreeSet::new();
-            for line in content.lines() {
-                if let Some((id, _)) = line.split_once('=') {
-                    let id = id.trim();
-                    if !id.is_empty() && id.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                    {
-                        set.insert(id.to_string());
-                    }
+        // Inspect the parsed messages for each locale without English fallback.
+        let loader: FluentLanguageLoader = fluent_language_loader!();
+        let ids = |locale: &str| {
+            let language: unic_langid::LanguageIdentifier = locale.parse().unwrap();
+            loader
+                .load_languages(&Localizations, std::slice::from_ref(&language))
+                .unwrap();
+            loader.with_message_iter(&language, |messages| {
+                let mut set = std::collections::BTreeSet::new();
+                for message in messages {
+                    let id = message.id.name;
+                    assert!(
+                        message.value.is_some(),
+                        "missing value for {id} in {locale}"
+                    );
+                    assert!(set.insert(id.to_owned()), "duplicate {id} in {locale}");
                 }
-            }
-            set
+                set
+            })
         };
         let base = std::path::Path::new("i18n");
-        let en = ids(&base.join("en").join("clipit.ftl"));
-        assert!(!en.is_empty());
+        let en = ids("en");
+        assert_eq!(
+            en.iter().filter(|id| id.starts_with("action-")).count(),
+            crate::actions::ACTIONS.len()
+        );
         let mut checked = 0;
         for entry in std::fs::read_dir(base)
             .expect("i18n dir must exist")
@@ -102,7 +168,7 @@ mod tests {
             if locale == "en" {
                 continue;
             }
-            let ids = ids(&path);
+            let ids = ids(locale.to_str().unwrap());
             let missing: Vec<_> = en.difference(&ids).collect();
             let extra: Vec<_> = ids.difference(&en).collect();
             assert!(
@@ -126,17 +192,18 @@ mod tests {
         let de: unic_langid::LanguageIdentifier = "de".parse().unwrap();
         localizer.select(&[de]).unwrap();
         assert_eq!(i18n_embed_fl::fl!(loader, "clear"), "Leeren");
+        assert_eq!(i18n_embed_fl::fl!(loader, "action-trim"), "Trimmen");
+        assert_eq!(i18n_embed_fl::fl!(loader, "kind-image"), "Bild");
 
         let ru: unic_langid::LanguageIdentifier = "ru".parse().unwrap();
         localizer.select(&[ru]).unwrap();
-        let strip = |s: String| s.replace(['\u{2068}', '\u{2069}'], "");
-        assert_eq!(strip(i18n_embed_fl::fl!(loader, "clear")), "Очистить");
+        assert_eq!(strip(&i18n_embed_fl::fl!(loader, "clear")), "Очистить");
         assert_eq!(
-            strip(i18n_embed_fl::fl!(loader, "expire-days", days = 2)),
+            strip(&i18n_embed_fl::fl!(loader, "expire-days", days = 2)),
             "2 дня"
         );
         assert_eq!(
-            strip(i18n_embed_fl::fl!(loader, "expire-days", days = 5)),
+            strip(&i18n_embed_fl::fl!(loader, "expire-days", days = 5)),
             "5 дней"
         );
     }

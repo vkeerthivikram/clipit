@@ -1,9 +1,9 @@
 //! Explicit image operations. Never pass clipboard text through a shell.
 use crate::history::{MAX_ENTRY_BYTES, MAX_IMAGE_BYTES, ensure_private_dir, write_private};
-use image::{DynamicImage, ImageFormat, ImageReader};
+use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader};
 use std::io::{Cursor, Read};
 
-fn decode(bytes: &[u8]) -> Option<DynamicImage> {
+pub(crate) fn decode(bytes: &[u8]) -> Option<DynamicImage> {
     if bytes.len() > MAX_IMAGE_BYTES {
         return None;
     }
@@ -19,8 +19,14 @@ fn decode(bytes: &[u8]) -> Option<DynamicImage> {
 }
 fn palette(img: &DynamicImage) -> String {
     let mut counts = std::collections::BTreeMap::new();
-    for px in img.thumbnail(128, 128).to_rgba8().pixels() {
-        let [r, g, b, a] = px.0;
+    // Sample at most 16,384 original pixels. Rotate the offset within each
+    // block to avoid always hitting the same stripe in a repeating pattern.
+    let total = img.width() * img.height();
+    let span = total.div_ceil(128 * 128).max(1);
+    for block in 0..total.div_ceil(span) {
+        let start = block * span;
+        let index = start + block % span.min(total - start);
+        let [r, g, b, a] = img.get_pixel(index % img.width(), index / img.width()).0;
         if a < 128 {
             continue;
         }
@@ -128,6 +134,22 @@ pub async fn run(path: std::path::PathBuf, action: &'static str) -> Option<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn palette_samples_actual_visible_colors_without_blending() {
+        let stripes = image::RgbaImage::from_fn(256, 128, |x, _| match x % 2 {
+            0 => image::Rgba([255, 0, 0, 255]),
+            _ => image::Rgba([0, 0, 255, 255]),
+        });
+        assert_eq!(
+            palette(&DynamicImage::ImageRgba8(stripes)),
+            "#0000FF #FF0000"
+        );
+        let mut img = image::RgbaImage::from_pixel(3, 2, image::Rgba([4, 5, 6, 0]));
+        img.put_pixel(1, 1, image::Rgba([1, 2, 3, 255]));
+        assert_eq!(palette(&DynamicImage::ImageRgba8(img)), "#010203");
+    }
+
     #[test]
     fn synthetic_image() {
         let img =

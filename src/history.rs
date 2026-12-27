@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io;
-use std::os::unix::fs::OpenOptionsExt;
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub const MAX_ENTRY_BYTES: usize = 100_000;
 /// Skip images bigger than this (bytes).
 pub const MAX_IMAGE_BYTES: usize = 4_000_000;
+const MAX_TEMPORARY_IMAGE_BYTES: usize = 32_000_000;
 
 fn now_secs() -> u64 {
     SystemTime::now()
@@ -23,6 +24,12 @@ pub enum Kind {
     #[default]
     Text,
     Image,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum UndoError {
+    SnippetConflict,
+    ImageLimit,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -50,6 +57,17 @@ pub struct Entry {
     pub ts: u64,
 }
 
+impl Entry {
+    fn image_bytes(&self, dir: Option<&Path>) -> u64 {
+        if let Some(bytes) = &self.memory_image {
+            return bytes.len() as u64;
+        }
+        dir.and_then(|dir| image_path(dir, self.image.as_deref()))
+            .and_then(|path| path.metadata().ok())
+            .map_or(0, |meta| meta.len())
+    }
+}
+
 /// Clipboard history, stored newest-first. Pinned entries are shown first.
 #[derive(Default)]
 pub struct History {
@@ -59,6 +77,8 @@ pub struct History {
 
 struct Storage {
     dir: PathBuf,
+    // Only noncanonical payloads explicitly referenced by a valid snapshot.
+    legacy_images: HashMap<String, fs::Metadata>,
     // Each panel instance has its own history and Undo state. Only one
     // instance can write the shared history and reclaim its image files.
     _lock: File,
@@ -76,8 +96,24 @@ impl Storage {
         lock.try_lock()?;
         Ok(Self {
             dir: dir.to_owned(),
+            legacy_images: HashMap::new(),
             _lock: lock,
         })
+    }
+
+    fn owns_image(&self, name: &str, file: &fs::DirEntry) -> io::Result<bool> {
+        if clipit_image_id(name.strip_suffix(".tmp").unwrap_or(name)).is_some() {
+            return Ok(true);
+        }
+        let Some(original) = self.legacy_images.get(name) else {
+            return Ok(false);
+        };
+        // A different file may have reused a retired legacy name.
+        let current = file.metadata()?;
+        Ok(original.dev() == current.dev()
+            && original.ino() == current.ino()
+            && original.ctime() == current.ctime()
+            && original.ctime_nsec() == current.ctime_nsec())
     }
 }
 
@@ -90,7 +126,7 @@ enum StoredHistory {
 
 impl History {
     pub fn load(dir: &Path) -> Self {
-        let storage = match Storage::open(dir) {
+        let mut storage = match Storage::open(dir) {
             Ok(storage) => {
                 harden_existing(dir);
                 Some(storage)
@@ -124,15 +160,37 @@ impl History {
         // Backfill ids/timestamps from older versions and drop image entries
         // whose payload file vanished.
         let now = now_secs();
+        let empty_text_id = hash_hex(b"");
         entries.retain_mut(|e| {
-            if e.id.is_empty() {
-                e.id = hash_hex(e.text.as_bytes());
-            }
             if e.ts == 0 {
                 e.ts = now;
             }
             if e.kind == Kind::Image {
-                return image_path(dir, e.image.as_deref()).is_some_and(|path| path.is_file());
+                let Some(name) = e.image.as_deref() else {
+                    return false;
+                };
+                let Some(path) = image_path(dir, Some(name)).filter(|p| p.is_file()) else {
+                    return false;
+                };
+                let canonical = clipit_image_id(name);
+                if canonical.is_none()
+                    && image_stem(name).is_some()
+                    && let Some(storage) = &mut storage
+                    && let Ok(meta) = path.symlink_metadata()
+                    && meta.is_file()
+                {
+                    storage.legacy_images.insert(name.to_owned(), meta);
+                }
+                // Older migrations hashed every image's empty text. Recover the
+                // original content ID from the filename or the legacy payload.
+                if e.id.is_empty() || e.id == empty_text_id {
+                    e.id = canonical
+                        .map(str::to_ascii_lowercase)
+                        .or_else(|| read_image(&path).map(|bytes| hash_hex(&bytes)))
+                        .unwrap_or_else(|| format!("image-{name}"));
+                }
+            } else if e.id.is_empty() {
+                e.id = hash_hex(e.text.as_bytes());
             }
             true
         });
@@ -144,16 +202,8 @@ impl History {
     }
 
     fn write_snapshot(storage: &Storage, entries: &[Entry]) -> io::Result<()> {
-        let path = storage.dir.join("history.json");
-        let tmp = storage.dir.join("history.json.tmp");
-        let result = serde_json::to_vec(entries)
-            .map_err(io::Error::from)
-            .and_then(|json| write_private(&tmp, &json))
-            .and_then(|()| fs::rename(&tmp, &path));
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result
+        let json = serde_json::to_vec(entries).map_err(io::Error::from)?;
+        write_atomic(&storage.dir.join("history.json"), &json)
     }
 
     /// Returns false when a write or image cleanup needs to be retried.
@@ -212,8 +262,8 @@ impl History {
             let file = file?;
             let name = file.file_name();
             if let Some(name) = name.to_str()
-                && is_clipit_image(name)
                 && !retained.contains(name)
+                && storage.owns_image(name, &file)?
                 && file.file_type()?.is_file()
                 && let Err(why) = fs::remove_file(file.path())
                 && why.kind() != io::ErrorKind::NotFound
@@ -263,13 +313,8 @@ impl History {
         true
     }
 
-    /// A temporary session cannot obtain a storage handle. Bound the
-    /// aggregate image memory even when users pin every temporary item.
-    pub fn add_volatile_image(&mut self, bytes: Vec<u8>) -> bool {
-        if self.storage.is_some() || bytes.len() > MAX_IMAGE_BYTES {
-            return false;
-        }
-        let id = hash_hex(&bytes);
+    /// A duplicate replaces its existing payload. Pinned images still count.
+    fn fits_temporary_images(&self, id: &str, len: usize) -> bool {
         let used: usize = self
             .entries
             .iter()
@@ -277,7 +322,16 @@ impl History {
             .filter_map(|e| e.memory_image.as_ref())
             .map(|b| b.len())
             .sum();
-        if used + bytes.len() > 32_000_000 {
+        used + len <= MAX_TEMPORARY_IMAGE_BYTES
+    }
+
+    /// A temporary session cannot obtain a storage handle.
+    pub fn add_volatile_image(&mut self, bytes: Vec<u8>) -> bool {
+        if self.storage.is_some() || bytes.len() > MAX_IMAGE_BYTES {
+            return false;
+        }
+        let id = hash_hex(&bytes);
+        if !self.fits_temporary_images(&id, bytes.len()) {
             return false;
         }
         self.insert(Entry {
@@ -301,6 +355,9 @@ impl History {
         let Some(storage) = &self.storage else {
             return false;
         };
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return false;
+        }
         let id = hash_hex(bytes);
         let dir = storage.dir.join("images");
         if let Err(why) = ensure_private_dir(&dir) {
@@ -309,8 +366,8 @@ impl History {
         }
         let file = format!("{id}.{ext}");
         let target = dir.join(&file);
-        if !target.is_file()
-            && let Err(why) = write_private(&target, bytes)
+        if read_image(&target).as_deref() != Some(bytes)
+            && let Err(why) = write_atomic(&target, bytes)
         {
             eprintln!("clipit: cannot write image: {why}");
             return false;
@@ -339,7 +396,17 @@ impl History {
         self.entries.insert(0, entry);
     }
 
-    pub fn snippet(&mut self, old: Option<&str>, name: &str, tags: &str, text: String) -> bool {
+    /// Commit a snippet and keep the previous history intact if the write fails.
+    pub fn save_snippet(
+        &mut self,
+        old: Option<&str>,
+        name: &str,
+        tags: &str,
+        text: String,
+    ) -> bool {
+        let Some(storage) = &self.storage else {
+            return false;
+        };
         let name = name.trim();
         if name.is_empty()
             || text.is_empty()
@@ -350,15 +417,21 @@ impl History {
             return false;
         }
         let id = format!("snippet-{}", hash_hex(name.as_bytes()));
-        if self.get(&id).is_some() && Some(id.as_str()) != old {
+        let previous = old.and_then(|key| {
+            self.entries
+                .iter()
+                .position(|entry| entry.id == key && !entry.name.is_empty())
+        });
+        if self
+            .entries
+            .iter()
+            .enumerate()
+            .any(|(index, entry)| entry.id == id && Some(index) != previous)
+        {
             return false;
         }
-        if let Some(key) = old
-            && self.get(key).is_some_and(|e| !e.name.is_empty())
-        {
-            self.delete(key);
-        }
-        self.insert(Entry {
+        let previous = previous.map(|index| (index, self.entries.remove(index)));
+        let snippet = Entry {
             id,
             text,
             kind: Kind::Text,
@@ -370,17 +443,50 @@ impl History {
             html: None,
             image: None,
             memory_image: None,
-        });
+        };
+        self.entries.insert(0, snippet);
+        // A snippet never changes image references. Only snapshot failure
+        // should roll back the edit, never a later image cleanup failure.
+        if let Err(why) = Self::write_snapshot(storage, &self.entries) {
+            self.entries.remove(0);
+            if let Some((index, entry)) = previous {
+                self.entries.insert(index, entry);
+            }
+            eprintln!("clipit: cannot save snippet: {why}");
+            return false;
+        }
         true
     }
+
     pub fn delete(&mut self, id: &str) -> Option<Entry> {
         let pos = self.entries.iter().position(|e| e.id == id)?;
         Some(self.entries.remove(pos))
     }
 
-    /// Re-add a previously deleted entry at the front (undo).
+    /// Check before consuming the deletion so a blocked Undo can be retried.
+    pub fn undo_delete(&mut self, undo: &mut Vec<Entry>) -> Result<bool, UndoError> {
+        let Some(entry) = undo.last() else {
+            return Ok(false);
+        };
+        if !entry.name.is_empty() && self.get(&entry.id).is_some() {
+            return Err(UndoError::SnippetConflict);
+        }
+        if let Some(bytes) = &entry.memory_image
+            && !self.fits_temporary_images(&entry.id, bytes.len())
+        {
+            return Err(UndoError::ImageLimit);
+        }
+        if let Some(entry) = undo.pop() {
+            self.restore(entry);
+        }
+        Ok(true)
+    }
+
+    /// Promote a live copy or restore a deleted one. If a clip was recaptured
+    /// after deletion, keep its newer rich text, timestamp and pin state.
     pub fn restore(&mut self, entry: Entry) {
-        self.insert(entry);
+        let current = self.delete(&entry.id).unwrap_or(entry);
+        self.entries.insert(0, current);
     }
 
     pub fn toggle_pin(&mut self, id: &str) {
@@ -418,21 +524,28 @@ impl History {
         self.entries.retain(|e| e.pinned || e.ts > cutoff);
     }
 
-    /// Deleted entries cannot be restored past the same TTL as active entries.
+    /// Deleted entries have the same expiry and pin exemptions as active ones.
     pub fn prune_undo(undo: &mut Vec<Entry>, expire_days: u64) -> bool {
         if expire_days == 0 {
             return false;
         }
         let cutoff = now_secs().saturating_sub(expire_days.saturating_mul(86_400));
         let before = undo.len();
-        undo.retain(|entry| entry.ts > cutoff);
+        undo.retain(|entry| entry.pinned || entry.ts > cutoff);
         undo.len() != before
     }
 
     /// Whether applying the limits changed the entries that need to be saved.
-    pub fn apply_limits(&mut self, expire_days: u64, history_size: usize) -> bool {
+    pub fn apply_limits(
+        &mut self,
+        expire_days: u64,
+        history_size: usize,
+        image_days: u64,
+        image_count: usize,
+    ) -> bool {
         let previous_size = self.entries.len();
         self.prune(expire_days);
+        self.image_limits(image_days, image_count);
         self.trim(history_size);
         self.entries.len() != previous_size
     }
@@ -443,22 +556,17 @@ impl History {
         }
         let before = undo.len();
         let cutoff = now_secs().saturating_sub(days.saturating_mul(86400));
-        undo.retain(|e| e.kind != Kind::Image || e.ts > cutoff);
+        undo.retain(|e| e.kind != Kind::Image || e.pinned || e.ts > cutoff);
         undo.len() != before
     }
     /// Text and image payload bytes, excluding saved exports.
     pub fn usage(&self) -> (u64, u64) {
         let mut text = 0;
         let mut images = 0;
+        let dir = self.storage.as_ref().map(|s| s.dir.as_path());
         for e in &self.entries {
             text += (e.text.len() + e.html.as_ref().map_or(0, String::len)) as u64;
-            images += e.memory_image.as_ref().map_or(0, |b| b.len() as u64);
-            images += self
-                .storage
-                .as_ref()
-                .and_then(|s| image_path(&s.dir, e.image.as_deref()))
-                .and_then(|p| p.metadata().ok())
-                .map_or(0, |m| m.len());
+            images += e.image_bytes(dir);
         }
         (text, images)
     }
@@ -480,7 +588,7 @@ impl History {
     }
     pub fn clean(&mut self, recent: bool) {
         let cutoff = now_secs().saturating_sub(900);
-        let dir = self.storage.as_ref().map(|s| s.dir.clone());
+        let dir = self.storage.as_ref().map(|s| s.dir.as_path());
         self.entries.retain(|e| {
             if e.pinned {
                 return true;
@@ -488,12 +596,8 @@ impl History {
             if recent {
                 return e.ts < cutoff;
             }
-            let size = dir
-                .as_ref()
-                .and_then(|d| image_path(d, e.image.as_deref()))
-                .and_then(|p| p.metadata().ok())
-                .map_or(0, |m| m.len());
-            size <= 1_000_000 && e.text.len() + e.html.as_ref().map_or(0, String::len) <= 80_000
+            e.image_bytes(dir) <= 1_000_000
+                && e.text.len() + e.html.as_ref().map_or(0, String::len) <= 80_000
         });
     }
     pub fn ranked(&self, q: &str) -> Vec<usize> {
@@ -530,9 +634,11 @@ impl History {
         entries
     }
 
+    #[cfg(test)]
     pub fn writable(&self) -> bool {
         self.storage.is_some()
     }
+
     pub fn total(&self) -> usize {
         self.entries.len()
     }
@@ -554,13 +660,26 @@ pub fn data_dir() -> PathBuf {
     base.join("clipit")
 }
 
-fn is_clipit_image(name: &str) -> bool {
-    let Some((stem, ext)) = name.rsplit_once('.') else {
-        return false;
-    };
-    matches!(ext, "png" | "jpg" | "gif" | "webp" | "bmp")
-        && stem.len() == 16
-        && stem.bytes().all(|byte| byte.is_ascii_hexdigit())
+fn image_stem(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    matches!(ext, "png" | "jpg" | "gif" | "webp" | "bmp").then_some(stem)
+}
+
+pub(crate) fn clipit_image_id(name: &str) -> Option<&str> {
+    image_stem(name).filter(|stem| stem.len() == 16 && stem.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn read_image(path: &Path) -> Option<Vec<u8>> {
+    if !path.symlink_metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    File::open(path)
+        .ok()?
+        .take(MAX_IMAGE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (!bytes.is_empty() && bytes.len() <= MAX_IMAGE_BYTES).then_some(bytes)
 }
 
 pub fn image_path(dir: &std::path::Path, file: Option<&str>) -> Option<PathBuf> {
@@ -598,6 +717,22 @@ pub fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()
         .mode(0o600)
         .open(path)?;
     file.write_all(bytes)
+}
+
+/// Only the storage lock holder writes these sibling files. Discard any
+/// interrupted write before creating a fresh owner-only temporary file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_added_extension("tmp");
+    if let Err(why) = fs::remove_file(&tmp)
+        && why.kind() != io::ErrorKind::NotFound
+    {
+        return Err(why);
+    }
+    let result = write_private(&tmp, bytes).and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 fn tighten(path: &std::path::Path, mode: u32) {
@@ -656,21 +791,22 @@ pub fn rel_time(ts: u64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
+    use std::os::unix::fs::DirBuilderExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    struct TestDir(PathBuf);
+    pub(crate) struct TestDir(pub(crate) PathBuf);
 
     impl TestDir {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let dir = std::env::temp_dir().join(format!(
                 "clipit-test-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));
-            ensure_private_dir(&dir).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&dir).unwrap();
             Self(dir)
         }
     }
@@ -680,6 +816,12 @@ mod tests {
             let _ = fs::remove_dir_all(&self.0);
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::TestDir;
+    use super::*;
 
     #[test]
     fn dedupe_moves_to_front_without_duplicates() {
@@ -782,14 +924,117 @@ mod tests {
     }
 
     #[test]
+    fn undo_keeps_aged_pinned_snippets_and_images_under_both_expiry_rules() {
+        let dir = TestDir::new();
+        let mut h = History::load(&dir.0);
+        assert!(h.save_snippet(None, "Saved", "", "body".into()));
+        let snippet = h.entries[0].id.clone();
+        assert!(h.add_image(b"pinned", "png"));
+        let image = hash_hex(b"pinned");
+        h.toggle_pin(&image);
+        let mut undo = vec![h.delete(&snippet).unwrap(), h.delete(&image).unwrap()];
+        for entry in &mut undo {
+            entry.ts = 1;
+        }
+        assert!(!History::prune_image_undo(&mut undo, 1));
+        assert!(!History::prune_undo(&mut undo, 1));
+        assert!(h.save(&undo));
+        assert_eq!(h.undo_delete(&mut undo), Ok(true));
+        assert_eq!(h.undo_delete(&mut undo), Ok(true));
+        assert_eq!(h.pinned_count(), 2);
+        assert_eq!(h.get(&snippet).unwrap().name, "Saved");
+        let path = image_path(&dir.0, h.get(&image).unwrap().image.as_deref()).unwrap();
+        assert_eq!(fs::read(path).unwrap(), b"pinned");
+    }
+
+    #[test]
     fn delete_returns_entry_and_undo_restores() {
         let mut h = History::default();
         h.add_text("a".into(), None, &[]);
         h.add_text("b".into(), None, &[]);
-        let removed = h.delete(&hash_hex(b"b")).unwrap();
+        let mut undo = vec![h.delete(&hash_hex(b"b")).unwrap()];
         assert_eq!(h.total(), 1);
-        h.restore(removed);
+        assert_eq!(h.undo_delete(&mut undo), Ok(true));
         assert_eq!(h.display()[0].text, "b");
+        assert_eq!(h.undo_delete(&mut undo), Ok(false));
+    }
+
+    #[test]
+    fn undo_preserves_newer_html_for_recaptured_text() {
+        let mut h = History::default();
+        h.add_text("same".into(), Some("old".into()), &[]);
+        let id = hash_hex(b"same");
+        let mut undo = vec![h.delete(&id).unwrap()];
+        h.add_text("same".into(), Some("new".into()), &[]);
+        h.toggle_pin(&id);
+        assert_eq!(h.undo_delete(&mut undo), Ok(true));
+        assert_eq!(h.total(), 1);
+        let entry = h.get(&id).unwrap();
+        assert!(entry.pinned);
+        assert_eq!(entry.html.as_deref(), Some("new"));
+    }
+
+    #[test]
+    fn undo_preserves_replacement_snippet_and_retries_after_rename() {
+        let dir = TestDir::new();
+        let mut h = History::load(&dir.0);
+        assert!(h.save_snippet(None, "A", "first", "old".into()));
+        let id = h.entries[0].id.clone();
+        let mut undo = vec![h.delete(&id).unwrap()];
+        assert!(h.save_snippet(None, "A", "second", "new".into()));
+        assert_eq!(h.undo_delete(&mut undo), Err(UndoError::SnippetConflict));
+        assert_eq!(h.get(&id).unwrap().text, "new");
+        assert_eq!(undo.len(), 1);
+        assert!(h.save_snippet(Some(&id), "B", "second", "new".into()));
+        assert_eq!(h.undo_delete(&mut undo), Ok(true));
+        assert!(undo.is_empty());
+        assert!(h.save(&undo));
+        drop(h);
+        let h = History::load(&dir.0);
+        assert_eq!(h.get(&id).unwrap().text, "old");
+        assert!(h.entries.iter().any(|e| e.name == "B" && e.text == "new"));
+    }
+
+    #[test]
+    fn undo_and_capture_share_the_temporary_image_budget() {
+        let mut h = History::default();
+        for i in 0..8 {
+            assert!(h.add_volatile_image(vec![i; MAX_IMAGE_BYTES]));
+        }
+        assert_eq!(h.usage().1, 32_000_000);
+        assert!(h.add_volatile_image(vec![7; MAX_IMAGE_BYTES]));
+        assert!(!h.add_volatile_image(vec![8]));
+        let id = h.entries[0].id.clone();
+        let mut undo = vec![h.delete(&id).unwrap()];
+        assert!(h.add_volatile_image(vec![8]));
+        assert_eq!(h.undo_delete(&mut undo), Err(UndoError::ImageLimit));
+        assert_eq!(h.usage().1, 28_000_001);
+        assert_eq!(undo.len(), 1);
+        h.delete(&hash_hex(&[8])).unwrap();
+        assert_eq!(h.undo_delete(&mut undo), Ok(true));
+        assert_eq!(h.usage().1, 32_000_000);
+        assert!(undo.is_empty());
+    }
+
+    #[test]
+    fn large_cleanup_counts_memory_and_file_images_and_keeps_pins() {
+        let dir = TestDir::new();
+        for mut h in [History::default(), History::load(&dir.0)] {
+            for size in [1_000_000, 1_000_001, 2_000_000] {
+                let bytes = vec![0; size];
+                if h.storage.is_some() {
+                    assert!(h.add_image(&bytes, "png"));
+                } else {
+                    assert!(h.add_volatile_image(bytes));
+                }
+            }
+            let pinned = h.entries[0].id.clone();
+            h.toggle_pin(&pinned);
+            h.clean(false);
+            assert_eq!(h.total(), 2);
+            assert!(h.get(&pinned).unwrap().pinned);
+            assert_eq!(h.usage().1, 3_000_000);
+        }
     }
 
     #[test]
@@ -860,6 +1105,94 @@ mod tests {
     }
 
     #[test]
+    fn legacy_image_ids_preserve_independent_pins_and_dedupe() {
+        let dir = TestDir::new();
+        let images = dir.0.join("images");
+        ensure_private_dir(&images).unwrap();
+        let first = hash_hex(b"one");
+        let second = hash_hex(b"two");
+        let file = format!("{first}.png");
+        write_private(&images.join(&file), b"one").unwrap();
+        write_private(&images.join("legacy.png"), b"two").unwrap();
+        let json = serde_json::json!({"entries": [
+            {"kind":"image", "image":file, "text":"", "pinned":false},
+            {"kind":"image", "image":"legacy.png", "text":"", "pinned":false, "id":hash_hex(b"")}
+        ]});
+        write_private(&dir.0.join("history.json"), json.to_string().as_bytes()).unwrap();
+        let mut h = History::load(&dir.0);
+        assert_eq!(h.get(&first).unwrap().image.as_ref(), Some(&file));
+        assert_eq!(h.get(&second).unwrap().image.as_deref(), Some("legacy.png"));
+        h.toggle_pin(&second);
+        assert!(h.add_image(b"two", "png"));
+        assert_eq!(h.total(), 2);
+        assert!(!h.get(&first).unwrap().pinned);
+        assert!(h.get(&second).unwrap().pinned);
+        assert!(h.save(&[]));
+        assert!(!images.join("legacy.png").exists());
+        assert_eq!(
+            fs::read(images.join(format!("{second}.png"))).unwrap(),
+            b"two"
+        );
+        // A new, unrelated file can reuse the retired legacy name.
+        write_private(&images.join("legacy.png"), b"unrelated").unwrap();
+        h.purge(&mut Vec::new()).unwrap();
+        assert_eq!(fs::read(images.join("legacy.png")).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn legacy_cleanup_requires_a_committed_snapshot_and_respects_undo() {
+        let dir = TestDir::new();
+        let images = dir.0.join("images");
+        ensure_private_dir(&images).unwrap();
+        let legacy = images.join("legacy.png");
+        let notes = images.join("notes.png");
+        write_private(&legacy, b"payload").unwrap();
+        write_private(&notes, b"unrelated").unwrap();
+        let json = br#"[{"kind":"image","image":"legacy.png","text":"","pinned":false}]"#;
+        write_private(&dir.0.join("history.json"), json).unwrap();
+        let mut h = History::load(&dir.0);
+        let mut secondary = History::load(&dir.0);
+        assert!(secondary.purge(&mut Vec::new()).is_err());
+        let mut undo = vec![h.delete(&hash_hex(b"payload")).unwrap()];
+        assert!(h.save(&undo));
+        assert!(legacy.is_file());
+        let tmp = dir.0.join("history.json.tmp");
+        ensure_private_dir(&tmp).unwrap();
+        assert!(h.purge(&mut undo).is_err());
+        assert_eq!(undo.len(), 1);
+        assert!(legacy.is_file());
+        fs::remove_dir(&tmp).unwrap();
+        h.purge(&mut undo).unwrap();
+        assert!(undo.is_empty());
+        assert!(!legacy.exists());
+        assert_eq!(fs::read(notes).unwrap(), b"unrelated");
+    }
+
+    #[test]
+    fn image_retry_replaces_truncated_payload_only_after_successful_write() {
+        let dir = TestDir::new();
+        let mut h = History::load(&dir.0);
+        let images = dir.0.join("images");
+        ensure_private_dir(&images).unwrap();
+        let bytes = b"complete";
+        let target = images.join(format!("{}.png", hash_hex(bytes)));
+        let tmp = target.with_added_extension("tmp");
+        write_private(&target, b"com").unwrap();
+        ensure_private_dir(&tmp).unwrap();
+        assert!(!h.add_image(bytes, "png"));
+        assert_eq!(h.total(), 0);
+        assert_eq!(fs::read(&target).unwrap(), b"com");
+        fs::remove_dir(&tmp).unwrap();
+        assert!(h.add_image(bytes, "png"));
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert!(!tmp.exists());
+        write_private(&target, b"corrupt!").unwrap();
+        assert!(h.add_image(bytes, "png"));
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert_eq!(h.total(), 1);
+    }
+
+    #[test]
     fn saved_history_reloads_pins_html_and_images() {
         let dir = TestDir::new();
         let mut history = History::load(&dir.0);
@@ -896,7 +1229,7 @@ mod tests {
             .ts = 1;
         let deleted = history.delete(&hash_hex(b"undo")).unwrap();
         history.save(std::slice::from_ref(&deleted));
-        assert!(history.apply_limits(1, 1));
+        assert!(history.apply_limits(1, 1, 0, 0));
         history.save(std::slice::from_ref(&deleted));
         assert!(!path(b"old").exists());
         assert!(!path(b"trimmed").exists());
@@ -921,9 +1254,11 @@ mod tests {
         let dir = TestDir::new();
         let images = dir.0.join("images");
         let orphan = images.join("0123456789abcdef.png");
+        let interrupted = orphan.with_added_extension("tmp");
         let unrelated = images.join("notes.png");
         ensure_private_dir(&images).unwrap();
         write_private(&orphan, b"orphan").unwrap();
+        write_private(&interrupted, b"partial").unwrap();
         write_private(&unrelated, b"notes").unwrap();
         let snapshot = dir.0.join("history.json");
         write_private(&snapshot, b"invalid JSON").unwrap();
@@ -933,10 +1268,12 @@ mod tests {
         history.save(&[]);
         assert_eq!(fs::read(&snapshot).unwrap(), b"invalid JSON");
         assert!(orphan.is_file());
+        assert!(interrupted.is_file());
 
         write_private(&snapshot, b"[]").unwrap();
         let _history = History::load(&dir.0);
         assert!(!orphan.exists());
+        assert!(!interrupted.exists());
         assert!(unrelated.is_file());
     }
 
@@ -951,6 +1288,9 @@ mod tests {
         let snapshot = fs::read(dir.0.join("history.json")).unwrap();
 
         let mut secondary = History::load(&dir.0);
+        assert!(history.writable());
+        assert!(!secondary.writable());
+        assert!(!secondary.save_snippet(None, "other", "", "dummy".into()));
         assert_eq!(secondary.total(), 1);
         secondary.clear();
         secondary.save(&[]);
@@ -972,8 +1312,8 @@ mod tests {
     fn snippets_survive_cleanup_and_reload() {
         let d = TestDir::new();
         let mut h = History::load(&d.0);
-        assert!(h.snippet(None, "example", "dummy", String::from("alpha")));
-        assert!(!h.snippet(None, "example", "duplicate", "b".into()));
+        assert!(h.save_snippet(None, "example", "dummy", String::from("alpha")));
+        assert!(!h.save_snippet(None, "example", "duplicate", "b".into()));
         h.clear();
         h.trim(0);
         assert!(h.save(&[]));
@@ -981,6 +1321,53 @@ mod tests {
         let h = History::load(&d.0);
         assert_eq!(h.display()[0].tags, "dummy");
     }
+
+    #[test]
+    fn failed_snippet_creation_can_be_retried() {
+        check_snippet_retry(None, "new");
+    }
+
+    #[test]
+    fn failed_snippet_edit_can_be_retried() {
+        check_snippet_retry(Some("original"), "original");
+    }
+
+    #[test]
+    fn failed_snippet_rename_can_be_retried() {
+        check_snippet_retry(Some("original"), "renamed");
+    }
+
+    fn check_snippet_retry(old_name: Option<&str>, new_name: &str) {
+        let dir = TestDir::new();
+        let mut h = History::load(&dir.0);
+        let old_id = old_name.map(|name| {
+            assert!(h.save_snippet(None, name, "first", "before".into()));
+            h.entries[0].id.clone()
+        });
+        // Keep a newer clip in front so a rollback must preserve the original order.
+        assert!(h.add_text("unrelated".into(), None, &[]));
+        assert!(h.save(&[]));
+        let path = dir.0.join("history.json");
+        let before = fs::read(&path).unwrap();
+        let tmp = dir.0.join("history.json.tmp");
+        fs::create_dir(&tmp).unwrap();
+        let save = |history: &mut History| {
+            history.save_snippet(old_id.as_deref(), new_name, "second", "after".into())
+        };
+        assert!(!save(&mut h));
+        assert_eq!(serde_json::to_vec(&h.entries).unwrap(), before);
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::remove_dir(tmp).unwrap();
+        assert!(save(&mut h));
+        drop(h);
+        let h = History::load(&dir.0);
+        assert_eq!(h.total(), 2);
+        assert_eq!(h.entries[0].name, new_name);
+        assert_eq!(h.entries[0].text, "after");
+        assert_eq!(h.entries[0].tags, "second");
+        assert_eq!(h.entries[1].text, "unrelated");
+    }
+
     #[test]
     fn extra_image_limits_protect_text_pins_and_expire_undo() {
         let dir = TestDir::new();

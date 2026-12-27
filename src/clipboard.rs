@@ -1,3 +1,4 @@
+use crate::selection::Payload;
 use cosmic::iced::futures::SinkExt;
 use cosmic::iced::{Subscription, futures};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -75,21 +76,58 @@ pub enum Clip {
     Image { bytes: Vec<u8>, format: ImageFormat },
 }
 
-fn read_clipboard(capture_images: bool) -> Option<Clip> {
-    match crate::selection::read(false, capture_images)? {
-        crate::selection::Payload::Text { text, html } => Some(Clip::Text { text, html }),
-        crate::selection::Payload::Image(bytes) if !bytes.is_empty() => {
-            let format = sniff_format(&bytes)?;
-            Some(Clip::Image { bytes, format })
-        }
-        crate::selection::Payload::Image(_) => None,
+/// Re-check disk images as well as incoming offers. A valid header alone
+/// does not mean a stored payload is still readable.
+pub(crate) fn checked_image(bytes: Vec<u8>) -> Option<Clip> {
+    let format = sniff_format(&bytes)?;
+    crate::picture::decode(&bytes)?;
+    Some(Clip::Image { bytes, format })
+}
+
+fn into_clip(payload: Payload) -> Option<Clip> {
+    match payload {
+        Payload::Empty => None,
+        Payload::Text { text, html } => Some(Clip::Text { text, html }),
+        Payload::Image(bytes) => checked_image(bytes),
     }
 }
 
-fn read_primary_text() -> Option<String> {
-    match crate::selection::read(true, false)? {
-        crate::selection::Payload::Text { text, .. } => Some(text),
-        crate::selection::Payload::Image(_) => None,
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Baseline {
+    #[default]
+    Pending,
+    Empty,
+    Content(u64),
+}
+
+impl Baseline {
+    /// Preserve the last confirmed state on a failed transfer. After resume
+    /// the first successful sample may still contain a private selection.
+    fn observe(&mut self, sample: Option<Payload>) -> Option<Clip> {
+        let sample = sample?;
+        // An owner can close the transfer without writing anything. Only a
+        // confirmed empty selection or excluded offer resets the baseline.
+        let hash = match &sample {
+            Payload::Empty => {
+                *self = Self::Empty;
+                return None;
+            }
+            Payload::Text { text, html } => {
+                if text.is_empty() || html.as_deref() == Some("") {
+                    return None;
+                }
+                hash_regular_text(text, html.as_deref())
+            }
+            Payload::Image(bytes) => hash_bytes(bytes),
+        };
+        let next = Self::Content(hash);
+        if *self == next {
+            return None; // Avoid decoding an unchanged image on every poll.
+        }
+        let clip = into_clip(sample)?;
+        let changed = *self != Self::Pending;
+        *self = next;
+        changed.then_some(clip)
     }
 }
 
@@ -103,21 +141,64 @@ pub fn set_clipboard(content: &Clip) -> bool {
         std::process::id(),
         SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
-    if copy_to(ClipboardType::Regular, content, &marker).is_err() {
+    if copy_to(ClipboardType::Regular, content, &marker).is_err() || !wait_for_owner(&marker, false)
+    {
         return false;
     }
+    mirror_primary(content, marker);
+    true
+}
+
+fn wait_for_owner(marker: &str, primary: bool) -> bool {
     for _ in 0..8 {
-        if crate::selection::owns(&marker) {
-            let mirror = content.clone();
-            std::thread::spawn(move || {
-                let _ = copy_to(ClipboardType::Primary, &mirror, &marker);
-            });
+        if crate::selection::owns(marker, primary) {
             return true;
         }
         std::thread::sleep(Duration::from_millis(12));
     }
     false
 }
+
+/// Serialize primary writes without making regular copy success wait on
+/// middle-click support. Keep only the newest pending job if the owner stalls.
+fn mirror_primary(content: &Clip, marker: String) {
+    use std::sync::{LazyLock, Mutex};
+    use std::thread;
+    use wl_clipboard_rs::copy::ClipboardType;
+
+    static PENDING: Mutex<Option<(Clip, String)>> = Mutex::new(None);
+    static WORKER: LazyLock<Option<thread::JoinHandle<()>>> = LazyLock::new(|| {
+        thread::Builder::new()
+            .name("clipit-primary".into())
+            .spawn(|| {
+                loop {
+                    let request = PENDING
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take();
+                    let Some((clip, marker)) = request else {
+                        thread::park();
+                        continue;
+                    };
+                    if crate::selection::owns(&marker, false)
+                        && copy_to(ClipboardType::Primary, &clip, &marker).is_ok()
+                    {
+                        // copy_multi returns on preparation. Let this offer reach
+                        // the compositor before starting the next mirror.
+                        wait_for_owner(&marker, true);
+                    }
+                }
+            })
+            .ok()
+    });
+    if let Some(worker) = WORKER.as_ref() {
+        *PENDING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((content.clone(), marker));
+        worker.thread().unpark();
+    }
+}
+
 fn copy_to(
     clipboard: wl_clipboard_rs::copy::ClipboardType,
     content: &Clip,
@@ -146,10 +227,9 @@ fn copy_to(
 }
 
 /// Emits new clipboard content every time it changes, and (when enabled)
-/// primary-selection text. The first read after startup establishes the
-/// baseline and is not emitted: an empty startup state means the first copy
-/// after launch is recorded, while an existing clipboard value is not
-/// re-added to the restored history.
+/// primary-selection text. Each target's first reliable sample establishes
+/// its own baseline. An existing selection on startup or resume stays out of
+/// history, while the first copy after an empty selection is captured.
 pub fn watch(
     poll_ms: u64,
     capture_images: bool,
@@ -168,75 +248,51 @@ pub fn watch(
                         crate::selection::events(capture_primary, capture_images, &tx)
                     });
                     while let Some(payload) = rx.recv().await {
-                        let clip = match payload {
-                            crate::selection::Payload::Text { text, html } => {
-                                Clip::Text { text, html }
-                            }
-                            crate::selection::Payload::Image(bytes) => {
-                                let Some(format) = sniff_format(&bytes) else {
-                                    continue;
-                                };
-                                Clip::Image { bytes, format }
-                            }
+                        let clip = if matches!(payload, Payload::Image(_)) {
+                            tokio::task::spawn_blocking(move || into_clip(payload))
+                                .await
+                                .ok()
+                                .flatten()
+                        } else {
+                            into_clip(payload)
                         };
-                        if output.send((epoch, clip)).await.is_err() {
+                        if let Some(clip) = clip
+                            && output.send((epoch, clip)).await.is_err()
+                        {
                             return;
                         }
                     }
                     // Data-control stream failed. Re-establish a polling baseline.
                     let mut ticker = tokio::time::interval(Duration::from_millis(poll_ms.max(100)));
                     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    // 0 means "no content on the clipboard".
-                    let mut baseline_regular: u64 = 0;
-                    let mut baseline_primary: u64 = 0;
-                    let mut initialized = false;
+                    let mut regular = Baseline::default();
+                    let mut primary = Baseline::default();
 
                     loop {
                         ticker.tick().await;
-                        let content =
-                            tokio::task::spawn_blocking(move || read_clipboard(capture_images))
-                                .await
-                                .ok()
-                                .flatten();
-                        let primary = if capture_primary {
-                            tokio::task::spawn_blocking(read_primary_text)
-                                .await
-                                .ok()
-                                .flatten()
-                        } else {
-                            None
-                        };
-                        let current_regular = match &content {
-                            Some(Clip::Text { text, html }) => {
-                                hash_regular_text(text, html.as_deref())
+                        for (is_primary, baseline) in [(false, &mut regular), (true, &mut primary)]
+                        {
+                            if is_primary && !capture_primary {
+                                continue;
                             }
-                            Some(Clip::Image { bytes, .. }) => hash_bytes(bytes),
-                            None => 0,
-                        };
-                        let current_primary = primary.as_deref().map_or(0, hash_text);
-                        if !initialized {
-                            initialized = true;
-                            baseline_regular = current_regular;
-                            baseline_primary = current_primary;
-                            continue;
-                        }
-                        if current_regular != baseline_regular {
-                            baseline_regular = current_regular;
-                            if let Some(content) = content
-                                && output.send((epoch, content)).await.is_err()
+                            let mut state = *baseline;
+                            let Ok((next, clip)) = tokio::task::spawn_blocking(move || {
+                                let sample = crate::selection::read(
+                                    is_primary,
+                                    !is_primary && capture_images,
+                                );
+                                let clip = state.observe(sample);
+                                (state, clip)
+                            })
+                            .await
+                            else {
+                                continue;
+                            };
+                            *baseline = next;
+                            if let Some(clip) = clip
+                                && output.send((epoch, clip)).await.is_err()
                             {
-                                break;
-                            }
-                        }
-                        if current_primary != baseline_primary {
-                            baseline_primary = current_primary;
-                            if let Some(text) = primary
-                                && output
-                                    .send((epoch, Clip::Text { text, html: None }))
-                                    .await
-                                    .is_err()
-                            {
-                                break;
+                                return;
                             }
                         }
                     }
@@ -255,6 +311,113 @@ pub(crate) fn hash_bytes(bytes: &[u8]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn image_bytes(format: image::ImageFormat, color: u8, width: u32) -> Vec<u8> {
+        let img = image::RgbImage::from_pixel(width, 1, image::Rgb([color, 0, 0]));
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, format).unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn capture_requires_a_decodable_image_within_limits() {
+        for (wire, expected) in [
+            (image::ImageFormat::Png, ImageFormat::Png),
+            (image::ImageFormat::Jpeg, ImageFormat::Jpeg),
+            (image::ImageFormat::WebP, ImageFormat::Webp),
+            (image::ImageFormat::Bmp, ImageFormat::Bmp),
+            (image::ImageFormat::Gif, ImageFormat::Gif),
+        ] {
+            let bytes = image_bytes(wire, 7, 2);
+            let truncated = bytes[..12].to_vec();
+            assert_eq!(sniff_format(&truncated), Some(expected));
+            assert!(into_clip(Payload::Image(truncated)).is_none());
+            assert!(matches!(
+                into_clip(Payload::Image(bytes.clone())),
+                Some(Clip::Image { format, bytes: captured }) if format == expected && captured == bytes
+            ));
+        }
+        let too_wide = image_bytes(image::ImageFormat::Png, 7, 8193);
+        assert!(into_clip(Payload::Image(too_wide)).is_none());
+    }
+
+    fn sample(text: &str) -> Payload {
+        Payload::Text {
+            text: text.into(),
+            html: None,
+        }
+    }
+
+    #[test]
+    fn polling_skips_private_text_after_initial_and_later_read_failures() {
+        let mut baseline = Baseline::default();
+        for input in [None, None, Some(sample("B")), None, Some(sample("B"))] {
+            assert!(baseline.observe(input).is_none());
+        }
+        assert!(matches!(
+            baseline.observe(Some(sample("C"))),
+            Some(Clip::Text { text, .. }) if text == "C"
+        ));
+        assert!(baseline.observe(Some(sample("C"))).is_none());
+    }
+
+    #[test]
+    fn polling_requires_nonempty_transfers_before_comparing_text() {
+        let rich = || Payload::Text {
+            text: "private".into(),
+            html: Some("<b>private</b>".into()),
+        };
+        for failed in [
+            sample(""),
+            Payload::Text {
+                text: "private".into(),
+                html: Some(String::new()),
+            },
+        ] {
+            let mut baseline = Baseline::default();
+            assert!(baseline.observe(Some(failed)).is_none());
+            assert!(baseline.observe(Some(rich())).is_none());
+            assert!(baseline.observe(Some(sample("fresh"))).is_some());
+        }
+    }
+
+    #[test]
+    fn polling_does_not_count_a_broken_image_transfer_as_a_clear() {
+        let mut baseline = Baseline::default();
+        let private = || Payload::Image(image_bytes(image::ImageFormat::Gif, 0, 2));
+        for input in [
+            Payload::Image(vec![]),
+            Payload::Image(b"GIF89a truncated".to_vec()),
+            private(),
+            Payload::Image(vec![0]),
+            Payload::Image(b"GIF89a truncated".to_vec()),
+            private(),
+        ] {
+            assert!(baseline.observe(Some(input)).is_none());
+        }
+        assert!(
+            baseline
+                .observe(Some(Payload::Image(image_bytes(
+                    image::ImageFormat::Gif,
+                    255,
+                    2
+                ))))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn polling_keeps_independent_empty_and_unavailable_baselines() {
+        let mut regular = Baseline::default();
+        let mut primary = Baseline::default();
+        assert!(regular.observe(Some(Payload::Empty)).is_none());
+        assert!(primary.observe(None).is_none());
+        assert!(regular.observe(Some(sample("first"))).is_some());
+        assert!(primary.observe(Some(sample("private"))).is_none());
+        assert!(primary.observe(Some(sample("fresh"))).is_some());
+        assert!(regular.observe(Some(Payload::Empty)).is_none());
+        assert!(regular.observe(Some(sample("first"))).is_some());
+    }
 
     #[test]
     fn sniff_detects_all_supported_formats() {
@@ -293,6 +456,7 @@ mod tests {
 mod integration {
     use super::*;
     use wl_clipboard_rs::copy::{ClipboardType, MimeSource, MimeType, Options, Source};
+    use wl_clipboard_rs::paste::{self, Seat};
     // Never point this test at a session display. tests/headless creates a
     // fresh private socket and a headless compositor with no desktop peers.
     #[test]
@@ -355,15 +519,28 @@ mod integration {
         pause(150);
         let mut rx = start();
         assert!(rx.try_recv().is_err());
-        assert!(set_clipboard(&Clip::Text {
-            text: "dummy self".into(),
-            html: None
-        }));
+        for i in 0..4 {
+            assert!(set_clipboard(&Clip::Text {
+                text: format!("dummy self {i}"),
+                html: None
+            }));
+        }
+        let marker = paste::get_mime_types(paste::ClipboardType::Regular, Seat::Unspecified)
+            .unwrap()
+            .into_iter()
+            .find(|mime| mime.starts_with("application/x-clipit-owner-"))
+            .unwrap();
+        assert!(wait_for_owner(&marker, true));
         pause(100);
+        assert!(
+            crate::selection::owns(&marker, true),
+            "older mirror overtook latest copy"
+        );
         assert!(rx.try_recv().is_err());
         let t = std::time::Instant::now();
-        for i in 0..20 {
-            put(&format!("dummy {i}"), false, false);
+        let expected: Vec<_> = (0..20).map(|i| format!("dummy {i}")).collect();
+        for text in &expected {
+            put(text, false, false);
             pause(25);
         }
         pause(200);
@@ -377,6 +554,9 @@ mod integration {
             seen.len(),
             t.elapsed()
         );
-        assert_ne!(seen, [] as [std::string::String; 0]);
+        assert_eq!(
+            seen, expected,
+            "missing, duplicated or reordered clipboard offers"
+        );
     }
 }

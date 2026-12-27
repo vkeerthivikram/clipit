@@ -10,10 +10,12 @@ impl Index {
         let t = lower.trim();
         let kind = if e.kind == Kind::Image {
             "image"
-        } else if t.starts_with("http://") || t.starts_with("https://") {
+        } else if (t.starts_with("http://") || t.starts_with("https://"))
+            && crate::actions::link(&e.text).is_some()
+        {
             "url"
         } else if t.starts_with(['{', '['])
-            && serde_json::from_str::<serde_json::Value>(&e.text).is_ok()
+            && serde_json::from_str::<serde::de::IgnoredAny>(&e.text).is_ok()
         {
             "json"
         } else if t.starts_with('#')
@@ -95,40 +97,113 @@ pub fn matches(e: &Entry, q: &str) -> bool {
         }
     })
 }
+
+fn match_range(line: &str, word: &str) -> Option<std::ops::Range<usize>> {
+    if word.is_empty() {
+        return None;
+    }
+    let lower = line.to_lowercase();
+    let index = lower.find(word)?;
+    if line.is_ascii() {
+        return Some(index..index + word.len());
+    }
+    // Each lowercase character maps back to its source, even when İ expands to i + ◌̇.
+    let mut source = line
+        .chars()
+        .enumerate()
+        .flat_map(|(i, c)| c.to_lowercase().map(move |_| i));
+    let start = source.nth(lower[..index].chars().count())?;
+    let end = source
+        .take(word.chars().count() - 1)
+        .last()
+        .unwrap_or(start)
+        + 1;
+    Some(start..end)
+}
+
 pub fn preview(e: &Entry, q: &str) -> String {
-    let word = q
+    const LIMIT: usize = 60;
+    let query = q.to_lowercase();
+    let word = query
         .split_whitespace()
-        .find(|x| !x.contains(':') && *x != "today")
-        .unwrap_or("")
-        .to_lowercase();
+        .find(|x| !x.starts_with("type:") && !matches!(*x, "today" | "is:pinned" | "is:snippet"))
+        .unwrap_or("");
     let mut lines = e.text.lines();
     let line = lines
         .clone()
-        .find(|l| l.to_lowercase().contains(&word))
-        .or_else(|| lines.clone().find(|l| fuzzy(&l.to_lowercase(), &word)))
+        .find(|l| l.to_lowercase().contains(word))
+        .or_else(|| lines.clone().find(|l| fuzzy(&l.to_lowercase(), word)))
         .or_else(|| lines.next())
         .unwrap_or("");
-    let lower = line.to_lowercase();
-    let start = lower.find(&word).map(|p| lower[..p].chars().count());
+    let hit = match_range(line, word).unwrap_or(0..0);
+    let context = LIMIT.saturating_sub(hit.len()).min(15);
+    let offset = hit.start.saturating_sub(context);
+    let end = hit.end.min(offset + LIMIT);
+    let mut chars = line.chars().enumerate().skip(offset);
     let mut out = String::new();
-    let offset = start.unwrap_or(0).saturating_sub(15);
     if offset > 0 {
         out.push('…');
     }
-    for (i, c) in line.chars().enumerate().skip(offset).take(60) {
-        if !word.is_empty() && Some(i) == start {
+    for (i, c) in chars.by_ref().take(LIMIT) {
+        if !hit.is_empty() && i == hit.start {
             out.push('⟦');
         }
         out.push(c);
-        if !word.is_empty() && Some(i + 1) == start.map(|n| n + word.chars().count()) {
+        if i + 1 == end {
             out.push('⟧');
         }
+    }
+    if chars.next().is_some() {
+        out.push('…');
     }
     out
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_highlights_original_characters_after_case_expansion() {
+        let mut h = crate::history::History::default();
+        h.add_text("İABC".into(), None, &[]);
+        let e = h.at(0).unwrap();
+        assert_eq!(preview(e, "abc"), "İ⟦ABC⟧");
+        assert_eq!(preview(e, "İa"), "⟦İA⟧BC");
+        assert_eq!(preview(e, "i"), "⟦İ⟧ABC");
+    }
+
+    #[test]
+    fn preview_keeps_brackets_balanced_at_the_window_edge() {
+        let mut h = crate::history::History::default();
+        let word = "é".repeat(60);
+        h.add_text(format!("before {word}x"), None, &[]);
+        let e = h.at(0).unwrap();
+        assert_eq!(preview(e, &word), format!("…⟦{word}⟧…"));
+        assert_eq!(preview(e, &format!("{word}x")), format!("…⟦{word}⟧…"));
+    }
+
+    #[test]
+    fn preview_keeps_literal_colons_and_skips_filters() {
+        let mut history = crate::history::History::default();
+        history.add_text("intro\nerror:42\nhttps://example.org".into(), None, &[]);
+        let rows = history.display();
+        let e = &rows[0];
+        assert!(matches(e, "type:text error:42"));
+        assert_eq!(preview(e, "TYPE:TEXT error:42"), "⟦error:42⟧");
+        assert_eq!(preview(e, "https://example.org"), "⟦https://example.org⟧");
+        assert_eq!(preview(e, "type:text"), "intro");
+    }
+
+    #[test]
+    fn filters_recognize_only_whole_links_and_accept_exact_json_numbers() {
+        let mut history = crate::history::History::default();
+        history.add_text("https://example.org/\nprivate-note".into(), None, &[]);
+        history.add_text(" https://example.org/\n".into(), None, &[]);
+        history.add_text("[1E+400]".into(), None, &[]);
+        assert_eq!(history.ranked("type:url"), [1]);
+        assert_eq!(history.ranked("type:json"), [0]);
+    }
+
     #[test]
     fn query_and_line() {
         let mut h = crate::history::History::default();

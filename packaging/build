@@ -15,6 +15,23 @@ stage=$work/tree
 install -Dm755 target/release/clipit "$stage/usr/bin/clipit"
 install -Dm644 resources/dev.clipit.Clipit.desktop "$stage/usr/share/applications/dev.clipit.Clipit.desktop"
 install -Dm644 LICENSE "$stage/usr/share/licenses/clipit/LICENSE"
+# The newest required GLIBC version can come from libm or the loader, too.
+# Ignore optional weak imports, and never guess a minimum for an unknown ABI.
+glibc_min=$(
+ readelf --wide --version-info "$stage/usr/bin/clipit" |
+  awk '
+   /^Version / { needs = ($2 == "needs") }
+   needs && $2 == "Name:" && $3 ~ /^GLIBC_/ && $5 != "WEAK" {
+    if ($3 !~ /^GLIBC_[0-9]+(\.[0-9]+)+$/) {
+     print "Unsupported glibc requirement: " $3 > "/dev/stderr"
+     exit 1
+    }
+    print substr($3, 7)
+   }
+  ' | sort -V | tail -n 1
+)
+[[ -n $glibc_min ]] || { echo "No required glibc versions found in the staged binary" >&2; exit 1; }
+echo "Staged Clipit requires glibc >= $glibc_min"
 cd "$stage"
 find . -exec touch -h -d "@$SOURCE_DATE_EPOCH" {} +
 archive() {
@@ -29,12 +46,13 @@ Section: utils
 Priority: optional
 Architecture: amd64
 Maintainer: Clipit contributors <noreply@users.noreply.github.com>
-Depends: libc6 (>= 2.39), libgcc-s1, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6
+Depends: libc6 (>= $glibc_min), libgcc-s1, libxkbcommon0, libwayland-client0, libfontconfig1, libfreetype6
 Suggests: tesseract-ocr, zbar-tools, xdg-utils
 Description: Local clipboard manager for the COSMIC panel
 CONTROL
 deb="$out/clipit_${version}-1_amd64.deb"
 dpkg-deb --root-owner-group --build . "$deb"
+dpkg-deb --field "$deb" Depends | tr ',' '\n' | grep -Fx "libc6 (>= $glibc_min)"
 dpkg-deb --extract "$deb" "$work/test"
 cmp usr/bin/clipit "$work/test/usr/bin/clipit"
 cat > .PKGINFO <<INFO
@@ -47,7 +65,7 @@ packager = Clipit contributors
 size = $(du -sb usr|cut -f1)
 arch = x86_64
 license = MIT
-depend = glibc>=2.39
+depend = glibc>=$glibc_min
 depend = libxkbcommon
 depend = wayland
 depend = fontconfig
@@ -55,14 +73,24 @@ depend = freetype2
 INFO
 pkg="$out/clipit-$version-1-$arch.pkg.tar.zst"
 archive .PKGINFO usr | zstd -q -c > "$pkg"
+tar --zstd -xOf "$pkg" .PKGINFO | grep -Fx "depend = glibc>=$glibc_min"
 tar --zstd -xOf "$pkg" usr/bin/clipit | cmp - usr/bin/clipit
 if command -v pacman >/dev/null;then mkdir "$work/db"; pacman --dbpath "$work/db" --config /dev/null -Qip "$pkg";fi
 cd - >/dev/null
+packages=("${deb##*/}" "${pkg##*/}" "clipit-$version-$arch.tar.gz")
 if [[ ${1:-} == --rpm ]];then
- rpmbuild -bb packaging/clipit.spec --define "_topdir $work/rpm" --define "appversion $version" --define "staged $stage" --define "_buildhost reproducible" --define "use_source_date_epoch_as_buildtime 1" --define "clamp_mtime_to_source_date_epoch 1"
- cp "$work"/rpm/RPMS/x86_64/*.rpm "$out"
- rpm -qpl "$out/clipit-$version-1.x86_64.rpm"
+ mkdir "$work/rpmdb"
+ rpmdb --dbpath "$work/rpmdb" --initdb
+ rpmbuild -bb packaging/clipit.spec --define "_dbpath $work/rpmdb" \
+  --define "_topdir $work/rpm" --define "appversion $version" --define "staged $stage" \
+  --define "glibc_min $glibc_min" --define "_buildhost reproducible" \
+  --define "use_source_date_epoch_as_buildtime 1" --define "build_mtime_policy clamp_to_source_date_epoch"
+ rpm_name="clipit-$version-1.$arch.rpm"
+ cp "$work/rpm/RPMS/$arch/$rpm_name" "$out"
+ rpm --dbpath "$work/rpmdb" -qpl "$out/$rpm_name"
+ rpm --dbpath "$work/rpmdb" -qpR "$out/$rpm_name" | grep -Fx "glibc >= $glibc_min"
+ packages+=("$rpm_name")
 fi
 cd "$out"
-sha256sum clipit* > SHA256SUMS
+sha256sum "${packages[@]}" > SHA256SUMS
 sha256sum -c SHA256SUMS

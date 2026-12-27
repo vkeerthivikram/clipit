@@ -13,8 +13,11 @@
 - `src/history.rs` — storage model, content-hash IDs and dedupe,
   private-permission file helpers. Deliberately free of i18n and cosmic
   dependencies.
-- `src/app.rs` — all UI, cosmic-config settings, the D-Bus `Toggle`
-  service, Super+V shortcut registration.
+- `src/app.rs` — app state, subscriptions, result selection, cosmic-config
+  settings, D-Bus `Toggle` service and Super+V shortcut registration.
+- `src/app/update.rs` — message handlers, capture sessions, expiry and copy acknowledgments.
+- `src/app/view.rs` — localized popup, editor, history rows and settings.
+- `src/app/export.rs` — validates image payloads and publishes completed private exports using an atomic rename.
 - `src/selection.rs` — same-offer transfers and ownership checks.
 - `src/actions.rs`, `src/search.rs`, `src/picture.rs` — local transformations, query handling and explicit image actions.
 - `src/i18n.rs` — fluent loader plus the `fl!` macro.

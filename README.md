@@ -140,11 +140,11 @@ Typing highlights the first result. ↑ and ↓ move through pages of results. E
 
 Search uses case-insensitive substrings and ordered character matching. Combine words with `today` (local date), `is:pinned`, `is:snippet` or `type:` followed by `text`, `url`, `email`, `code`, `json`, `color`, `command`, `path` or `image`. Types are local heuristics. The circle button covers previews until toggled again. Opening a draft reveals its contents.
 
-- Ctrl+E or ✎ opens an editable plain-text copy of a row. Transformation buttons operate on the draft. Check the preview before copying. Escape discards it. Only pressing the browser button asks xdg-open to open an HTTP(S) link. Clipboard commands and QR results are never executed.
-- Ctrl+N or + creates a named snippet. Give it a unique name and optional tags. Save updates the selected snippet or creates a separate pinned item from ordinary text. Snippets survive ordinary clears and limits. Deleting one or purging all history removes it.
-- Ctrl+M or ☑ marks the highlighted item in order. Use ↵ or comma to preview a merge of text items. ▶1 puts only the next item on the clipboard. Paste manually, reopen and repeat. Re-mark to deselect.
-- Expand a stored image. HEX shows dimensions, file bytes and up to five sample colors. OCR and QR require local Tesseract with English data and ZBar (zbarimg) respectively. They run only when pressed. Outputs open in the editor. PNG, JPEG and ½ PNG **save** a conversion under the private Clipit saved directory. Animated images use one frame and JPEG loses transparency. A warning indicates unavailable tools or invalid input.
-- In Data, the temporary button switches to a separate 15-minute memory-only history and discards Undo and queue state. It blocks export and snippet saving and limits active temporary images to 32 MB. Press ■ to end early. Clipit discards temporary entries on exit or expiry. Memory can be swapped or captured by crash dumps. The OS clipboard, primary selection and other apps may retain copies.
+- Ctrl+E or ✎ opens an editable plain-text copy of a row. Transformation buttons operate on the draft. JSON formatting preserves exact numbers and key order. Removing tracking parameters keeps the original encoding of other parameters. Check the preview before copying. Escape discards it. Open accepts a single HTTP(S) URL. Internal spaces, line breaks and control characters disable it. Only pressing the browser button invokes xdg-open. Clipboard commands and QR results are never executed.
+- Ctrl+N or + creates a named snippet. Give it a unique name and optional tags. Save updates the selected snippet or creates a separate pinned item from ordinary text. If a save fails, the draft stays open for retry and the previous version stays intact. Snippets survive ordinary clears and limits. Deleting one or purging all history removes it. If another snippet now has the deleted name, rename the replacement before retrying Undo.
+- Ctrl+M or ☑ marks the highlighted item in order. Merge buttons appear for text-only selections. Each button counts its own separators toward the 100,000-byte UTF-8 limit. ▶1 puts only the next item on the clipboard. Paste manually, reopen and repeat. Re-mark to deselect.
+- Expand a stored image. HEX shows dimensions, file bytes and up to five sampled pixel colors. If you request several image actions in succession, only the latest result opens in the editor. OCR and QR require local Tesseract with English data and ZBar (zbarimg) respectively. They run only when pressed. Outputs open in the editor. PNG, JPEG and ½ PNG **save** a conversion under the private Clipit saved directory. Animated images use one frame and JPEG loses transparency. A warning indicates unavailable tools or invalid input.
+- In Data, the temporary button switches to a separate 15-minute memory-only history and discards Undo and queue state. It blocks export and snippet saving and limits active temporary images to 32 MB, including images restored by Undo. Press ■ to end early. Regular history continues to expire during the session. Clipit discards temporary entries on exit or expiry. Memory can be swapped or captured by crash dumps. The OS clipboard, primary selection and other apps may retain copies.
 - Data shows payload bytes. Image day and count buttons cycle extra unpinned limits (0 disables the extra limit). Lower limits take effect immediately. Clear 15m removes recent unpinned items. Large cleanup removes unpinned images above 1 MB and text plus HTML above 80 kB. Both clear Undo. Ordinary cleanup and purge leave exports and explicitly saved conversions alone.
 
 See [verification and disposable smoke checks](ROADMAP.md) and [binary packages, upgrades and removal](packaging/README.md).
@@ -159,8 +159,8 @@ Capture:
   through history into HTML-aware apps. The expanded view can show the
   HTML source
 - Images: PNG, JPEG, GIF, WebP, and BMP capture (probed in that order).
-  Stored bytes are re-sniffed by magic before saving, so mislabeled offers
-  do not poison the history. Re-copy serves the stored format's own MIME
+  Clipit checks the format and decodes images with size limits before capture.
+  Each dimension must fit within 8,192 pixels and the decoder has a 96 MiB allocation budget. Re-copy serves the stored format's own MIME
   type. Animated GIFs capture whole and render their first frame in the
   popup
 - Optional primary-selection capture: middle-click copies land in the same
@@ -191,19 +191,19 @@ Stored under `$XDG_DATA_HOME/clipit` (usually `~/.local/share/clipit`):
 | Path | Contents |
 | --- | --- |
 | `history.json` | Text entries, HTML alternatives, image filenames, pins, timestamps |
-| `images/*` | Captured images (`.png`, `.jpg`, `.webp`, `.bmp`) |
+| `images/*` | Captured images (`.png`, `.jpg`, `.gif`, `.webp`, `.bmp`) |
 
 Files are written `0600`, directories `0700`. On startup Clipit tightens older files that were created with looser permissions. This is not encryption. Anyone who can run as your user can read the files. Other accounts on the machine cannot, if the permissions hold.
 
 Ignore patterns are case-insensitive substrings, not regex or a guarantee that secrets will be recognized. They check plain text and raw HTML, not images, browser-rendered HTML, or existing history. **Clear history** retains pins and clears undo. **Purge all history** in Settings → Data also removes pins and stored images. It does not overwrite freed disk blocks, remove exports or backups, or clear the current system clipboard.
 
-Export writes the same data to `~/Documents/clipit-export-<unix-time>/` with the same owner-only permissions. Treat that folder like the live history.
+Export writes to `~/Documents/clipit-export-<unix-time>/` with owner-only permissions. Simultaneous exports get separate numbered folders. The folder appears only after the snapshot and all referenced images are written. A missing image or a mismatch with its Clipit filename stops the export. Treat that folder like the live history.
 
 ## How it works
 
-A persistent data-control connection observes regular selection offers and optionally primary text on one seat. It discards initial offers after startup or resume. It requests plain text and HTML from the same offer under a shared 500 ms transfer deadline. If the event stream ends, polling re-establishes a baseline. Both paths require compositor support. Rapid changes and connection failures can lose samples.
+A persistent data-control connection observes regular selection offers and optionally primary text on one seat. It discards initial offers after startup or resume. It requests plain text and HTML from the same offer under a shared 500 ms transfer deadline. If the event stream ends, polling waits for a reliable first sample from each selection independently. A timeout leaves the last reliable sample intact. If the first read after resume fails, Clipit may skip a new copy to keep private content out of history. Both paths require compositor support. Rapid changes and connection failures can lose samples.
 
-A copy includes a private ownership MIME marker. Clipit looks for that marker in an independent regular selection offer before promoting the entry or closing the popup. Primary mirroring is best effort. This verifies observed selection ownership, not whether another application will accept a paste. The watcher skips Clipit offers and retains a sticky hash guard.
+A copy includes a private ownership MIME marker. Clipit looks for that marker in an independent regular selection offer before promoting the entry or closing the popup. Primary mirroring is best effort. Pending writes run in order, with the newest request replacing any still waiting. This verifies observed selection ownership, not whether another application will accept a paste. The watcher skips Clipit offers and retains a sticky hash guard.
 
 Text entries are keyed by the plain-text hash; the HTML variant hangs off the same entry. Image entries key on the byte hash, which is also the payload filename. The stored format comes from a magic-byte sniff, not from the sending app's claim. History is newest-first, pins sorted to the top. Saves go through a temp file then rename, so a crash mid-write does not wipe the list.
 

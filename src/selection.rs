@@ -24,7 +24,6 @@ use wayland_protocols_wlr::data_control::v1::client::{
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_millis(500);
 
-#[derive(Clone)]
 enum Offer {
     Ext(ext_offer::ExtDataControlOfferV1),
     Wlr(wlr_offer::ZwlrDataControlOfferV1),
@@ -49,10 +48,23 @@ impl Offer {
 #[derive(Default)]
 struct State {
     mime: HashMap<ObjectId, Vec<String>>,
-    regular: Option<Offer>,
-    primary: Option<Offer>,
-    events: Vec<(bool, Offer)>,
+    events: Vec<(bool, Option<Offer>)>,
     finished: bool,
+}
+
+impl State {
+    // A NULL selection event confirms an empty clipboard. No event (or a
+    // finished device) means this connection cannot establish a baseline.
+    fn current(&self, primary: bool) -> Option<&Option<Offer>> {
+        if self.finished {
+            return None;
+        }
+        self.events
+            .iter()
+            .rev()
+            .find(|(is_primary, _)| *is_primary == primary)
+            .map(|(_, offer)| offer)
+    }
 }
 
 delegate_noop!(State: ignore WlSeat);
@@ -80,12 +92,9 @@ macro_rules! dispatch_selection {
             ) {
                 use $device_module::Event;
                 match event {
-                    Event::Selection { id } => {state.regular = id.map(Offer::$variant);if let Some(o)=state.regular.clone(){state.events.push((false,o));}},
-                    Event::PrimarySelection { id } => {state.primary = id.map(Offer::$variant);if let Some(o)=state.primary.clone(){state.events.push((true,o));}},
-                    Event::Finished => {
-                        state.finished=true;state.regular = None;
-                        state.primary = None;
-                    }
+                    Event::Selection { id } => state.events.push((false, id.map(Offer::$variant))),
+                    Event::PrimarySelection { id } => state.events.push((true, id.map(Offer::$variant))),
+                    Event::Finished => state.finished = true,
                     _ => {}
                 }
             }
@@ -157,7 +166,12 @@ fn text_type(types: &[String]) -> Option<&str> {
 }
 
 pub enum Payload {
-    Text { text: String, html: Option<String> },
+    /// Confirmed empty selection or an offer intentionally excluded from capture.
+    Empty,
+    Text {
+        text: String,
+        html: Option<String>,
+    },
     Image(Vec<u8>),
 }
 
@@ -187,12 +201,13 @@ fn connect(primary: bool) -> Option<(wayland_client::EventQueue<State>, State)> 
     Some((queue, state))
 }
 
-pub fn owns(marker: &str) -> bool {
-    let Some((_, state)) = connect(false) else {
+pub fn owns(marker: &str, primary: bool) -> bool {
+    let Some((_, state)) = connect(primary) else {
         return false;
     };
     state
-        .regular
+        .current(primary)
+        .and_then(Option::as_ref)
         .and_then(|o| state.mime.get(&o.id()))
         .is_some_and(|types| types.iter().any(|t| t == marker))
 }
@@ -203,11 +218,13 @@ pub fn events(primary: bool, images: bool, tx: &tokio::sync::mpsc::Sender<Payloa
     let mut baseline = true;
     while !state.finished && !tx.is_closed() {
         for (is_primary, offer) in std::mem::take(&mut state.events) {
+            let Some(offer) = offer else { continue };
             let types = state.mime.remove(&offer.id()).unwrap_or_default();
             if !baseline
                 && (!is_primary || primary)
                 && !tx.is_closed()
                 && let Some(payload) = transfer(&queue, &offer, &types, is_primary, images)
+                && !matches!(payload, Payload::Empty)
             {
                 tx.blocking_send(payload).ok()?;
             }
@@ -236,16 +253,17 @@ pub fn events(primary: bool, images: bool, tx: &tokio::sync::mpsc::Sender<Payloa
     }
     Some(())
 }
+
+/// None means no reliable observation, including a failed HTML transfer.
 pub fn read(primary: bool, capture_images: bool) -> Option<Payload> {
-    let (queue, mut state) = connect(primary)?;
-    let offer = if primary {
-        state.primary.clone()?
-    } else {
-        state.regular.clone()?
+    let (queue, state) = connect(primary)?;
+    let Some(offer) = state.current(primary)? else {
+        return Some(Payload::Empty);
     };
-    let types = state.mime.remove(&offer.id())?;
-    transfer(&queue, &offer, &types, primary, capture_images)
+    let types = state.mime.get(&offer.id())?;
+    transfer(&queue, offer, types, primary, capture_images)
 }
+
 fn transfer(
     queue: &wayland_client::EventQueue<State>,
     offer: &Offer,
@@ -258,7 +276,7 @@ fn transfer(
             .iter()
             .any(|t| t.starts_with("application/x-clipit-owner-"))
     {
-        return None;
+        return Some(Payload::Empty);
     }
     let (mime, html, limit, is_text) = if let Some(mime) = text_type(types) {
         let html = if primary {
@@ -268,7 +286,7 @@ fn transfer(
         };
         (mime, html, crate::history::MAX_ENTRY_BYTES, true)
     } else if capture_images && !primary {
-        let mime = [
+        let Some(mime) = [
             "image/png",
             "image/jpeg",
             "image/gif",
@@ -276,10 +294,12 @@ fn transfer(
             "image/bmp",
         ]
         .into_iter()
-        .find(|mime| types.iter().any(|t| t == mime))?;
+        .find(|mime| types.iter().any(|t| t == mime)) else {
+            return Some(Payload::Empty);
+        };
         (mime, None, crate::history::MAX_IMAGE_BYTES, false)
     } else {
-        return None;
+        return Some(Payload::Empty);
     };
     let start = |mime: &str| -> Option<File> {
         let (reader, writer) = rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC).ok()?;
@@ -297,20 +317,24 @@ fn transfer(
     let deadline = Instant::now() + TRANSFER_TIMEOUT;
     let bytes = read_bounded(&mut data, limit, deadline).ok()?;
     if is_text {
-        let text = String::from_utf8(bytes).ok()?;
-        let html = match rich {
-            Some(mut pipe) => Some(
-                String::from_utf8(
-                    read_bounded(&mut pipe, crate::history::MAX_ENTRY_BYTES, deadline).ok()?,
-                )
-                .ok()?,
-            ),
-            None => None,
-        };
-        Some(Payload::Text { text, html })
+        text_payload(bytes, rich, deadline)
     } else {
         Some(Payload::Image(bytes))
     }
+}
+
+fn text_payload(bytes: Vec<u8>, rich: Option<File>, deadline: Instant) -> Option<Payload> {
+    let text = String::from_utf8(bytes).ok()?;
+    // An advertised HTML alternative must arrive before comparing samples.
+    // Otherwise the same plain text with recovered HTML looks like a new copy.
+    let html = match rich {
+        Some(mut pipe) => {
+            let data = read_bounded(&mut pipe, crate::history::MAX_ENTRY_BYTES, deadline).ok()?;
+            Some(String::from_utf8(data).ok()?)
+        }
+        None => None,
+    };
+    Some(Payload::Text { text, html })
 }
 
 fn read_bounded(file: &mut File, limit: usize, deadline: Instant) -> io::Result<Vec<u8>> {
@@ -350,6 +374,28 @@ fn read_bounded(file: &mut File, limit: usize, deadline: Instant) -> io::Result<
 mod tests {
     use super::*;
     use std::io::Write as _;
+
+    #[test]
+    fn only_a_reported_null_selection_confirms_empty() {
+        let mut state = State::default();
+        assert!(state.current(false).is_none());
+        state.events.push((false, None));
+        assert!(matches!(state.current(false), Some(None)));
+        assert!(state.current(true).is_none());
+        state.finished = true;
+        assert!(state.current(false).is_none());
+    }
+
+    #[test]
+    fn failed_html_read_does_not_create_a_plain_text_sample() {
+        let (reader, writer) = rustix::pipe::pipe().unwrap();
+        File::from(writer).write_all(b"<b>B</b>").unwrap();
+        assert!(text_payload(b"B".to_vec(), Some(reader.into()), Instant::now()).is_none());
+        assert!(matches!(
+            text_payload(b"B".to_vec(), None, Instant::now()),
+            Some(Payload::Text { html: None, .. })
+        ));
+    }
 
     #[test]
     fn secret_marker_overrides_available_plain_text() {
